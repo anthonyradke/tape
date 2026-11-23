@@ -185,7 +185,9 @@ fn run(app: AppHandle) {
         let started = Instant::now();
         match spawn_engine(&shared) {
             Ok(child) => {
+                shared.engine_pid.store(child.id(), Ordering::Relaxed);
                 let reason = watch(&app, child, &mut alarm);
+                shared.engine_pid.store(0, Ordering::Relaxed);
                 if shared.quitting.load(Ordering::Relaxed) {
                     shared.engine_stopped.store(true, Ordering::Relaxed);
                     return;

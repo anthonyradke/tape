@@ -78,6 +78,8 @@ function renderSettings() {
     ${row("Show mouse pointer", toggle("showCursor", s.showCursor, "Show mouse pointer"))}
     ${row("Capture method", select("capture", METHODS, s.capture))}
     ${row("Problems", `<button class="btn sm press" data-act="open-log">Open log</button><button class="btn sm press" data-act="self-test">Run self-test</button>`)}
+    ${row("Performance", `<button class="btn sm press" data-act="perf-test" ${view.status.recording ? 'disabled title="Stop the recording first"' : ""}>Test performance</button>`)}
+    <p class="note">Runs a GPU load that stands in for a game, with replay off, then on, then with each other monitor kept, and shows what tape costs it. Takes about a minute and empties the replay buffer.</p>
     <p class="note">tape ${esc(view.version)}${p.gpu ? `, ${esc(p.gpu)}` : ""}</p>
   </div></section>`);
 
@@ -427,9 +429,15 @@ document.addEventListener("click", async (e) => {
       return;
     }
     case "self-test":
+      $("report-title").textContent = "Self-test";
       $("report-text").textContent = "Running. This takes about 20 seconds, and replay keeps running.";
       $("report").hidden = false;
       return invoke("self_test");
+    case "perf-test":
+      $("report-title").textContent = "Performance test";
+      $("report-text").textContent = "Starting. Leave the PC alone until it's done: anything else using the GPU shows up in the numbers.";
+      $("report").hidden = false;
+      return invoke("perf_test");
     case "links":
       $("links").hidden = false;
       renderLinks();
@@ -557,7 +565,13 @@ listen("saved", (e) => {
 });
 listen("error", (e) => toast(e.payload, true));
 listen("selftest", (e) => {
+  $("report-title").textContent = "Self-test";
   $("report-text").textContent = e.payload;
+  $("report").hidden = false;
+});
+listen("perftest", (e) => {
+  $("report-title").textContent = "Performance test";
+  $("report-text").textContent = e.payload.report ?? `${e.payload.text}\n\nLeave the PC alone until it's done: anything else using the GPU shows up in the numbers.`;
   $("report").hidden = false;
 });
 

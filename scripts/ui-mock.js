@@ -166,6 +166,11 @@
           return setTimeout(() => emit("link-copied", "https://tape-clips.example.workers.dev/abc123"), 600);
         }
         if (cmd === "save_clip" || cmd === "save_short_clip") return emit("saved", "C:\\Users\\me\\Videos\\Tape\\Counter-Strike 2\\Counter-Strike 2 2026.11.01 - 21.30.00.11.DVR.mp4");
+        if (cmd === "perf_test") {
+          const steps = ["Replay off", "Main monitor", "+ Monitor 2", "+ Monitor 3"];
+          steps.forEach((s, i) => setTimeout(() => emit("perftest", { text: `Step ${i + 1} of 4: ${s}. About ${(4 - i) * 12} s left.`, report: null }), i * 300));
+          return setTimeout(() => emit("perftest", { text: "", report: "tape 0.3.0 performance test\nNVIDIA GeForce RTX 4070 Ti, driver 32.0.16.1088\nCapture: 60 fps, H264, 50 Mbps, each monitor's own size\n\nA GPU load at 2560x1440 stands in for a game that keeps the GPU busy.\n\n                  Load fps   Change  GPU 3D  Encoder   tape 3D/enc\nReplay off           151.2        -     99%       0%             -\nMain monitor         147.9    -2.2%     99%      14%      3% / 14%\n+ Monitor 2          145.0    -4.1%     99%      27%      5% / 27%\n+ Monitor 3          141.6    -6.3%     99%      45%      8% / 45%\n\nCapture\n  Main monitor    Monitor 1 60 fps\n  + Monitor 2     Monitor 1 60 fps; Monitor 2 60 fps\n  + Monitor 3     Monitor 1 60 fps; Monitor 2 60 fps; Monitor 3 60 fps\n\nReplay of the main monitor costs the load 2.2% of its frame rate. Each other monitor kept adds about 2.1% more.\nCapture kept up at 60 fps throughout.\n\nA game that's held back by the CPU or a frame cap rather than the GPU loses less than the load does.\n" }), 1400);
+        }
         if (cmd === "self_test") return setTimeout(() => emit("selftest", "tape 0.1.0 self-test\nWindows 10.0.26100\n\nCapture\n  Desktop Duplication: OK"), 300);
       },
     },

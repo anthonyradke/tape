@@ -5,6 +5,7 @@ mod cue;
 mod hotkeys;
 mod library;
 mod overlay;
+mod perf;
 mod share;
 mod state;
 mod supervisor;
@@ -54,6 +55,11 @@ fn main() {
             let path = args.get(2).map_or("tape-self-test.txt", String::as_str);
             let settings = args.get(3).map(Path::new);
             std::process::exit(tape_engine::self_test(Path::new(path), settings));
+        }
+        Some("--gpu-load") => {
+            let number = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<u32>().ok());
+            let seconds = args.get(2).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(8.0);
+            std::process::exit(tape_engine::gpu_load(seconds, number("--loops"), number("--pid")));
         }
         Some("--share-copy") => {
             let (Some(input), Some(output)) = (args.get(2), args.get(3)) else { std::process::exit(2) };
@@ -119,6 +125,7 @@ fn main() {
             commands::open_log,
             commands::pick_folder,
             commands::self_test,
+            perf::perf_test,
             update::update_state,
             update::check_update,
             update::install_update,

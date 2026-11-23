@@ -270,6 +270,13 @@ impl Backend for Fake {
     }
 }
 
+/// Stands in for the GPU load where there's no GPU to load: waits as long, and reports a frame
+/// rate that tape's own threads lower a little, so the report has something to show.
+pub fn gpu_load(seconds: f64, loops: Option<u32>) -> tape_core::perf::LoadResult {
+    std::thread::sleep(Duration::from_secs_f64(seconds.clamp(0.0, 60.0)));
+    tape_core::perf::LoadResult { fps: 240.0, loops: loops.unwrap_or(64), width: 2560, height: 1440, ..Default::default() }
+}
+
 /// Stands in for the shared copy where there's no Media Foundation: the clip itself, in steps so
 /// progress shows, or a trim of it for a range. `TAPE_FAKE_SHARE_FAIL` makes it fail, for the UI.
 pub fn share_copy(

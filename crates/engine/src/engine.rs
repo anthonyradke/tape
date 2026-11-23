@@ -644,6 +644,9 @@ impl Engine {
             problem: stats.problem.lock().unwrap().clone(),
             replay_seconds: sink.replay_seconds() as f32,
             clip_seconds: sink.clip_seconds() as f32,
+            frames: sink.frames(),
+            dropped: stats.dropped.load(Ordering::Relaxed),
+            late: stats.late.load(Ordering::Relaxed),
         };
         let mut out = vec![of(&self.main_id(), true, &self.sink, &self.stats)];
         out.extend(self.extras.iter().map(|e| of(&e.id, false, &e.sink, &e.stats)));

@@ -7,6 +7,7 @@ mod convert;
 mod cursor;
 mod encoder;
 mod gfx;
+pub mod load;
 mod selftest;
 pub mod share;
 mod video;

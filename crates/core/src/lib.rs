@@ -9,6 +9,7 @@ pub mod ipc;
 pub mod mp4;
 pub mod naming;
 pub mod packet;
+pub mod perf;
 pub mod record;
 pub mod ring;
 pub mod settings;

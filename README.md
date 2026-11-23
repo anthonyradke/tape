@@ -29,6 +29,9 @@ OBS or ffmpeg underneath. It was written after the NVIDIA app's instant replay k
 - Replay of other monitors besides the main one, each with its own capture and encoder session. Save clip takes a
   clip from each monitor picked in Settings or the Alt+Z panel, and optional keys save from one monitor or from all
   of them. Only the main monitor is recorded.
+- A performance test in Settings that runs a GPU load standing in for a game, with replay off, on the main monitor
+  and then with each other monitor added, and reports the load's frame rate, GPU 3D and encoder use, tape's share
+  of them, and whether capture kept up.
 - Recording alongside replay, from one encoder session.
 - H.264, HEVC or AV1, chosen from what the GPU reports, with bitrate, frame rate and quality settings that apply as
   soon as they change.

@@ -81,6 +81,35 @@ pub fn share_copy(input: &std::path::Path, output: &std::path::Path, range: Opti
     }
 }
 
+/// Entry point for `tape --gpu-load <seconds> [--loops <n>] [--pid <engine pid>]`, the GPU load
+/// the performance test measures tape against. A process of its own for the same reason as the
+/// engine. Without `--loops` it first finds a load that keeps the GPU busy. Reports one JSON line
+/// on stdout: `{"done":{...}}` (a `tape_core::perf::LoadResult`) or `{"error":"..."}`.
+pub fn gpu_load(seconds: f64, loops: Option<u32>, engine_pid: Option<u32>) -> i32 {
+    let line = match run_load(seconds, loops, engine_pid) {
+        Ok(result) => serde_json::json!({ "done": result }),
+        Err(e) => {
+            log::line(&format!("GPU load failed: {e}"));
+            serde_json::json!({ "error": e })
+        }
+    };
+    println!("{line}");
+    i32::from(line.get("error").is_some())
+}
+
+#[cfg(windows)]
+fn run_load(seconds: f64, loops: Option<u32>, engine_pid: Option<u32>) -> Result<tape_core::perf::LoadResult, String> {
+    if std::env::var_os("TAPE_FAKE").is_some() {
+        return Ok(fake::gpu_load(seconds, loops));
+    }
+    win::load::run(seconds, loops, engine_pid)
+}
+
+#[cfg(not(windows))]
+fn run_load(seconds: f64, loops: Option<u32>, _engine_pid: Option<u32>) -> Result<tape_core::perf::LoadResult, String> {
+    Ok(fake::gpu_load(seconds, loops))
+}
+
 type Range = Option<(f64, f64)>;
 
 #[cfg(windows)]

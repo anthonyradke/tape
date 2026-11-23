@@ -258,10 +258,13 @@ pub fn view(app: AppHandle) -> View {
         .filter(|name| name != tape_core::game::DESKTOP)
         .collect();
     games.sort_by_key(|name| name.to_lowercase());
+    // One lock for both: a guard taken inside the struct expression lives to the end of the
+    // statement, so locking the probe again there would deadlock.
+    let probe = shared.probe.lock().unwrap().clone();
     let view = View {
-        replay_ram: settings.replay_ram_total(&main_monitor(&settings, &shared.probe.lock().unwrap())),
+        replay_ram: settings.replay_ram_total(&main_monitor(&settings, &probe)),
         status: shared.status.lock().unwrap().clone(),
-        probe: shared.probe.lock().unwrap().clone(),
+        probe,
         health: shared.health.lock().unwrap().clone(),
         hotkey_errors: shared.hotkey_errors.lock().unwrap().clone(),
         clips,

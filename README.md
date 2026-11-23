@@ -26,6 +26,9 @@ OBS or ffmpeg underneath. It was written after the NVIDIA app's instant replay k
   the disk until a clip is saved.
 - A second key that saves a shorter clip, the last 30 seconds by default.
 - Clips saved in quick succession don't overlap: each starts where the last one ended.
+- Replay of other monitors besides the main one, each with its own capture and encoder session. Save clip takes a
+  clip from each monitor picked in Settings or the Alt+Z panel, and optional keys save from one monitor or from all
+  of them. Only the main monitor is recorded.
 - Recording alongside replay, from one encoder session.
 - H.264, HEVC or AV1, chosen from what the GPU reports, with bitrate, frame rate and quality settings that apply as
   soon as they change.
@@ -45,7 +48,8 @@ OBS or ffmpeg underneath. It was written after the NVIDIA app's instant replay k
   in a browser and embeds in chat apps, then expires after 7 days. Storage use against R2's free 10 GB is shown in
   the app. See [share/README.md](share/README.md).
 - Clips sorted into a folder per game under `Videos\Tape`, using NVIDIA's file names
-  (`Fortnite 2026.10.08 - 22.14.44.26.DVR.mp4`, without `.DVR` for recordings).
+  (`Fortnite 2026.10.08 - 22.14.44.26.DVR.mp4`, without `.DVR` for recordings). A clip from a monitor other than
+  the main one adds its name after the time (`... 22.14.44.26 Monitor 2.DVR.mp4`).
 - Global hotkeys, defaulting to the ones ShadowPlay uses (Alt+F10, Alt+F9, Alt+Shift+F10, Alt+Z), plus Alt+F11 for
   a short clip, Alt+F8 for a marker and an optional key that saves a clip and copies its link.
 - Automatic recovery when capture or the encoder crashes or hangs, with a tone if replay stays down, and a quiet

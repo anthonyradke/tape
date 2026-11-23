@@ -12,9 +12,12 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use crate::{commands, overlay, tray};
 use crate::state::Shared;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Action {
     SaveClip,
+    SaveAllMonitors,
+    /// From the monitor with this output id.
+    SaveMonitor(String),
     ShortClip,
     ShareClip,
     ToggleRecording,
@@ -39,9 +42,11 @@ pub fn plugin() -> TauriPlugin<Wry> {
             if event.state() != ShortcutState::Pressed {
                 return;
             }
-            let action = BINDINGS.lock().unwrap().iter().find(|(id, _)| *id == shortcut.id()).map(|(_, a)| *a);
+            let action = BINDINGS.lock().unwrap().iter().find(|(id, _)| *id == shortcut.id()).map(|(_, a)| a.clone());
             match action {
                 Some(Action::SaveClip) => commands::do_save_clip(app),
+                Some(Action::SaveAllMonitors) => commands::do_save_all_monitors(app),
+                Some(Action::SaveMonitor(id)) => commands::do_save_monitor(app, id),
                 Some(Action::ShortClip) => commands::do_save_short_clip(app),
                 Some(Action::ShareClip) => crate::share::save_and_share(app),
                 Some(Action::ToggleRecording) => commands::do_toggle_recording(app),
@@ -57,16 +62,19 @@ pub fn plugin() -> TauriPlugin<Wry> {
         .build()
 }
 
-fn wanted(keys: &Hotkeys) -> [(&String, Action); 7] {
-    [
+fn wanted(keys: &Hotkeys) -> Vec<(&String, Action)> {
+    let mut out = vec![
         (&keys.save_clip, Action::SaveClip),
+        (&keys.save_all_monitors, Action::SaveAllMonitors),
         (&keys.short_clip, Action::ShortClip),
         (&keys.share_clip, Action::ShareClip),
         (&keys.toggle_recording, Action::ToggleRecording),
         (&keys.toggle_replay, Action::ToggleReplay),
         (&keys.overlay, Action::Overlay),
         (&keys.marker, Action::Marker),
-    ]
+    ];
+    out.extend(keys.save_monitor.iter().map(|(id, key)| (key, Action::SaveMonitor(id.clone()))));
+    out
 }
 
 /// Re-registers everything from the settings. A key that's taken (the NVIDIA overlay still

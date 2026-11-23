@@ -8,14 +8,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tape_core::game::Tracker;
-use tape_core::ipc::{AudioSource, Command, Event, QualityCounts, SavedKind, Status, VideoStatus};
+use tape_core::ipc::{AudioSource, Command, Event, Monitor, MonitorReplay, QualityCounts, SavedKind, Status, VideoStatus};
 use tape_core::mp4::write_clip;
 use tape_core::naming::{self, ClipKind};
 use tape_core::record::Finished;
 use tape_core::settings::{Settings, NO_DEVICE};
 use tape_core::sink::Sink;
 
-use crate::backend::{AudioContext, AudioShared, Backend, Clock, VideoContext, VideoStats};
+use crate::backend::{AudioContext, AudioShared, Backend, Clock, Sinks, VideoContext, VideoStats};
 use crate::log;
 use crate::mix;
 use crate::quality::Meter;
@@ -50,7 +50,7 @@ struct Worker {
 
 impl Worker {
     fn spawn(
-        name: &'static str,
+        name: String,
         stop: Arc<AtomicBool>,
         restarts: Arc<AtomicU32>,
         mut on_failure: impl FnMut(String) + Send + 'static,
@@ -59,7 +59,7 @@ impl Worker {
     ) -> Worker {
         let flag = stop.clone();
         let thread = thread::Builder::new()
-            .name(name.into())
+            .name(name.clone())
             .spawn(move || {
                 let mut failures = 0usize;
                 while !flag.load(Ordering::Relaxed) {
@@ -107,6 +107,32 @@ fn panic_text(panic: &Box<dyn std::any::Any + Send>) -> String {
     format!("panic: {text}")
 }
 
+/// Another monitor kept for instant replay: a capture, an encoder and a replay buffer of its own,
+/// with the same sound as the main one. Never recorded.
+struct Extra {
+    id: String,
+    sink: Arc<Sink>,
+    stats: Arc<VideoStats>,
+    video: Option<Worker>,
+}
+
+impl Extra {
+    fn stop_video(&mut self) {
+        if let Some(w) = self.video.take() {
+            w.stop();
+        }
+        self.stats.running.store(false, Ordering::Relaxed);
+    }
+}
+
+/// One clip of a save: which monitor, the file it goes in, and where it ends.
+struct Target {
+    label: String,
+    sink: Arc<Sink>,
+    path: PathBuf,
+    end: i64,
+}
+
 struct Engine {
     backend: Arc<dyn Backend>,
     /// What's running: `requested` with the current game's replay length and bitrate, less any
@@ -121,6 +147,14 @@ struct Engine {
     /// Live bitrate for the video thread, see `VideoContext::bitrate_mbps`.
     bitrate: Arc<AtomicU32>,
     sink: Arc<Sink>,
+    /// The main sink and every extra one, which the audio thread feeds.
+    sinks: Arc<Sinks>,
+    /// Other monitors kept for replay, in the order of `Settings::replay_monitors`.
+    extras: Vec<Extra>,
+    /// The monitors as last listed, for the main one's id and for names.
+    monitors: Vec<Monitor>,
+    /// What all the replay buffers together may hold, split between them. None for no limit.
+    ram_limit: Option<usize>,
     clock: Clock,
     events: Sender<Event>,
     video: Option<Worker>,
@@ -165,10 +199,35 @@ impl Engine {
     }
 
     /// `game_age`: how long ago a game can have been in front and still be the one this is of.
-    fn output_path(&mut self, kind: ClipKind, game_age: Duration) -> PathBuf {
+    fn game_for(&mut self, game_age: Duration) -> String {
         self.track_game();
-        let game = self.games.game(game_age, Instant::now());
-        naming::output_path(&self.folder(), &game, kind, chrono::Local::now())
+        self.games.game(game_age, Instant::now())
+    }
+
+    /// The main monitor's output id: the chosen one if it's connected, else the primary, which is
+    /// what capture falls back to.
+    fn main_id(&self) -> String {
+        let chosen = self.monitors.iter().find(|m| !self.settings.monitor.is_empty() && m.id == self.settings.monitor);
+        let found = chosen.or_else(|| self.monitors.iter().find(|m| m.primary)).or(self.monitors.first());
+        found.map_or_else(|| self.settings.monitor.clone(), |m| m.id.clone())
+    }
+
+    /// "Monitor 2", as Settings lists it, for the status and file names.
+    fn label(&self, id: &str) -> String {
+        match self.monitors.iter().find(|m| m.id == id) {
+            Some(m) => m.name.clone(),
+            // Unplugged since it was chosen. Windows ids look like \\.\DISPLAY3.
+            None => id.trim_start_matches(['\\', '.']).to_string(),
+        }
+    }
+
+    /// Other monitors that should be kept now: only with replay on, and never the main one twice.
+    fn wanted_extras(&self) -> Vec<String> {
+        if !(self.configured && self.settings.replay) {
+            return Vec::new();
+        }
+        let main = self.main_id();
+        self.settings.replay_monitors.iter().filter(|id| **id != main).cloned().collect()
     }
 
     /// Every counter the quality report is made of, as totals since the engine started.
@@ -211,19 +270,18 @@ impl Engine {
     }
 
     fn spawn_video(&self) -> Worker {
+        self.spawn_video_of("video".into(), self.settings.clone(), self.sink.clone(), self.stats.clone(), false)
+    }
+
+    /// The pipeline for one monitor, the one `settings.monitor` names.
+    fn spawn_video_of(&self, name: String, settings: Settings, sink: Arc<Sink>, stats: Arc<VideoStats>, exact_monitor: bool) -> Worker {
         let stop = Arc::new(AtomicBool::new(false));
-        let ctx = VideoContext {
-            sink: self.sink.clone(),
-            clock: self.clock,
-            stop: stop.clone(),
-            stats: self.stats.clone(),
-            bitrate_mbps: self.bitrate.clone(),
-        };
-        let (backend, settings) = (self.backend.clone(), self.settings.clone());
-        let (fail_stats, beat_stats, clock) = (self.stats.clone(), self.stats.clone(), self.clock);
-        self.stats.beat(&self.clock);
+        let ctx = VideoContext { sink, clock: self.clock, stop: stop.clone(), stats: stats.clone(), bitrate_mbps: self.bitrate.clone(), exact_monitor };
+        let backend = self.backend.clone();
+        let (fail_stats, beat_stats, clock) = (stats.clone(), stats.clone(), self.clock);
+        stats.beat(&self.clock);
         Worker::spawn(
-            "video",
+            name,
             stop,
             self.restarts.clone(),
             move |message| {
@@ -238,12 +296,12 @@ impl Engine {
 
     fn spawn_audio(&self) -> Worker {
         let stop = Arc::new(AtomicBool::new(false));
-        let ctx = AudioContext { sink: self.sink.clone(), clock: self.clock, stop: stop.clone(), shared: self.audio_shared.clone() };
+        let ctx = AudioContext { sinks: self.sinks.clone(), clock: self.clock, stop: stop.clone(), shared: self.audio_shared.clone() };
         let (backend, settings) = (self.backend.clone(), self.settings.clone());
         let shared = self.audio_shared.clone();
         let (has_system, has_mic) = (self.settings.system_audio != NO_DEVICE, self.settings.microphone != NO_DEVICE);
         Worker::spawn(
-            "audio",
+            "audio".into(),
             stop,
             self.restarts.clone(),
             // Video carries on without sound, but the user has to be told.
@@ -270,6 +328,56 @@ impl Engine {
             self.stop_audio();
             self.stop_video();
         }
+        self.reconcile_extras();
+    }
+
+    /// Starts and stops the other monitors' pipelines to match the settings. A monitor dropped
+    /// from the list takes its buffer with it.
+    fn reconcile_extras(&mut self) {
+        let wanted = self.wanted_extras();
+        let before: Vec<String> = self.extras.iter().map(|e| e.id.clone()).collect();
+        let mut kept = Vec::new();
+        for mut extra in std::mem::take(&mut self.extras) {
+            if wanted.contains(&extra.id) {
+                kept.push(extra);
+            } else {
+                log!("no longer keeping replay of {}", extra.id);
+                extra.stop_video();
+            }
+        }
+        let tracks = mix::tracks(&self.settings);
+        for id in &wanted {
+            let mut extra = match kept.iter().position(|e| e.id == *id) {
+                Some(at) => kept.remove(at),
+                None => {
+                    log!("keeping replay of {id} too");
+                    let sink = Sink::new(self.settings.replay, self.settings.replay_seconds);
+                    Extra { id: id.clone(), sink, stats: Arc::default(), video: None }
+                }
+            };
+            if extra.video.is_none() {
+                extra.sink.set_audio(tracks.clone());
+                let mut settings = self.settings.clone();
+                settings.monitor = id.clone();
+                extra.video = Some(self.spawn_video_of(format!("video {id}"), settings, extra.sink.clone(), extra.stats.clone(), true));
+            }
+            self.extras.push(extra);
+        }
+        if before != wanted {
+            let mut all = vec![self.sink.clone()];
+            all.extend(self.extras.iter().map(|e| e.sink.clone()));
+            self.sinks.set(all);
+            self.split_memory();
+        }
+    }
+
+    /// Shares the RAM the replay buffers may use evenly between the monitors kept.
+    fn split_memory(&self) {
+        let share = self.ram_limit.map(|limit| limit / (1 + self.extras.len()));
+        self.sink.set_memory_limit(share);
+        for extra in &self.extras {
+            extra.sink.set_memory_limit(share);
+        }
     }
 
     fn configure(&mut self, requested: Settings) {
@@ -282,6 +390,8 @@ impl Engine {
         let retune = new.bitrate_mbps != self.settings.bitrate_mbps;
         let restart_audio = new.audio_differs(&self.settings);
         self.configured = true;
+        // Cheap, and the main monitor's id and every name come from it.
+        self.monitors = self.backend.monitors();
         if self.sink.is_recording() && (restart_video || retune || restart_audio) {
             // A change like this would split the file. It waits for the recording to end;
             // everything else (folder, volumes, replay length) applies now.
@@ -312,9 +422,15 @@ impl Engine {
         }
         if restart_video {
             self.stop_video();
+            for extra in &mut self.extras {
+                extra.stop_video();
+            }
         }
         if restart_audio && !restart_video {
             self.sink.set_audio(mix::tracks(&new));
+            for extra in &self.extras {
+                extra.sink.set_audio(mix::tracks(&new));
+            }
         }
         self.audio_shared.system_volume.store(new.system_volume, Ordering::Relaxed);
         self.audio_shared.mic_volume.store(new.mic_volume, Ordering::Relaxed);
@@ -322,51 +438,93 @@ impl Engine {
         // Before the pipeline (re)starts, which reads it; a running one picks it up as it goes.
         self.bitrate.store(new.bitrate_mbps, Ordering::Relaxed);
         self.sink.set_replay(new.replay, new.replay_seconds);
+        for extra in &self.extras {
+            extra.sink.set_replay(new.replay, new.replay_seconds);
+        }
         self.settings = new;
         self.reconcile();
     }
 
     /// `seconds`: at most this much, never more than the replay length. None for all of it.
-    /// `request` comes back in the event it ends with.
-    fn save_clip(&mut self, seconds: Option<u32>, request: u64) {
+    /// `request` comes back in the event that answers it. `monitors`: output ids to take a clip
+    /// from, empty for the main one.
+    fn save_clip(&mut self, seconds: Option<u32>, request: u64, monitors: Vec<String>) {
         let failed = move |message: String| Event::Error { message, clip: true, stopped: false, request };
         if !self.settings.replay {
             let _ = self.events.send(failed("Instant replay is off".into()));
             return;
         }
         let full = self.settings.replay_seconds;
-        let (sink, events, seconds) = (self.sink.clone(), self.events.clone(), seconds.map_or(full, |s| s.clamp(1, full)));
+        let seconds = seconds.map_or(full, |s| s.clamp(1, full));
+        let main = self.main_id();
+        let mut sinks: Vec<(String, Option<String>, Arc<Sink>)> = Vec::new();
+        let mut missing = Vec::new();
+        let wanted = if monitors.is_empty() { vec![String::new()] } else { monitors };
+        for id in wanted {
+            let found = if id.is_empty() || id == main {
+                Some((main.clone(), None, self.sink.clone()))
+            } else {
+                self.extras.iter().find(|e| e.id == id).map(|e| (id.clone(), Some(self.label(&id)), e.sink.clone()))
+            };
+            match found {
+                Some(target) if !sinks.iter().any(|(id, _, _)| *id == target.0) => sinks.push(target),
+                Some(_) => {}
+                None => missing.push(self.label(&id)),
+            }
+        }
+        if sinks.is_empty() {
+            let message = format!("{} isn't kept for instant replay. Turn it on in Settings under Video.", missing.join(" and "));
+            let _ = self.events.send(failed(message));
+            return;
+        }
+        // Fixed first, so every monitor's clip ends at the same moment: its newest frame now. The
+        // next clip of each starts at the keyframe this asks for.
+        let ends: Vec<i64> = sinks.iter().map(|(_, _, sink)| sink.clip_end()).collect();
         // Anything played in the last `seconds` is in the clip.
-        let path = self.output_path(ClipKind::Replay, Duration::from_secs(seconds as u64));
-        // The clip ends at the newest frame now; the next one starts at the keyframe this asks for.
-        let end = sink.clip_end();
+        let game = self.game_for(Duration::from_secs(seconds as u64));
+        let (folder, when) = (self.folder(), chrono::Local::now());
+        let several = sinks.len() > 1;
+        let targets: Vec<Target> = sinks
+            .into_iter()
+            .zip(ends)
+            .map(|((id, tag, sink), end)| Target {
+                label: self.label(&id),
+                path: naming::output_path(&folder, &game, ClipKind::Replay, when, tag.as_deref()),
+                sink,
+                end,
+            })
+            .collect();
+        let events = self.events.clone();
         thread::spawn(move || {
             let deadline = Instant::now() + CLIP_AUDIO_WAIT;
-            while !sink.audio_caught_up(end) && Instant::now() < deadline {
+            while !targets.iter().all(|t| t.sink.audio_caught_up(t.end)) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(10));
             }
-            let event = match sink.clip_until(seconds, end) {
-                None if sink.replay_seconds() > 0.0 => failed("Nothing new since the last clip".into()),
-                None => failed("Nothing has been buffered yet".into()),
-                Some(clip) => match write_file(&path, &clip) {
-                    Ok(bytes) => {
-                        log!("saved clip {} ({bytes} bytes)", path.display());
-                        Event::Saved { kind: SavedKind::Clip, path: path.display().to_string(), bytes, request, part: false }
+            // The first clip saved answers the request; the others come as extras.
+            let mut answered = false;
+            let mut failures = Vec::new();
+            for t in &targets {
+                match save_one(t, seconds) {
+                    Ok((path, bytes)) => {
+                        let _ = events.send(Event::Saved { kind: SavedKind::Clip, path, bytes, request, part: false, extra: answered });
+                        answered = true;
                     }
-                    Err(e) => {
-                        log!("clip failed: {e}");
-                        sink.clip_failed(&clip);
-                        failed(format!("Couldn't save the clip: {e}"))
-                    }
-                },
-            };
-            let _ = events.send(event);
+                    Err(message) => failures.push(if several { format!("{}: {message}", t.label) } else { message }),
+                }
+            }
+            for message in failures {
+                // Once one clip is saved the save worked, and the rest are only reported.
+                let event = if answered { Event::Error { message, clip: false, stopped: false, request: 0 } } else { failed(message) };
+                answered = true;
+                let _ = events.send(event);
+            }
         });
     }
 
     fn start_recording(&mut self) {
         if !self.sink.is_recording() {
-            let path = self.output_path(ClipKind::Recording, RECENT_GAME);
+            let game = self.game_for(RECENT_GAME);
+            let path = naming::output_path(&self.folder(), &game, ClipKind::Recording, chrono::Local::now(), None);
             self.sink.start_recording(path);
             self.reconcile();
         }
@@ -391,12 +549,14 @@ impl Engine {
         }
         if finished.bytes > 0 {
             let path = finished.path.display().to_string();
-            let _ = self.events.send(Event::Saved { kind: SavedKind::Recording, path, bytes: finished.bytes, request: 0, part: !stopped });
+            let _ = self.events.send(Event::Saved { kind: SavedKind::Recording, path, bytes: finished.bytes, request: 0, part: !stopped, extra: false });
         }
     }
 
     fn hung(&self) -> bool {
-        self.video.is_some() && (self.clock.now_us() as u64 / 1000).saturating_sub(self.stats.beat_ms.load(Ordering::Relaxed)) > HANG_LIMIT_MS
+        let now_ms = self.clock.now_us() as u64 / 1000;
+        let stuck = |stats: &VideoStats| now_ms.saturating_sub(stats.beat_ms.load(Ordering::Relaxed)) > HANG_LIMIT_MS;
+        (self.video.is_some() && stuck(&self.stats)) || self.extras.iter().any(|e| e.video.is_some() && stuck(&e.stats))
     }
 
     fn poll(&mut self) {
@@ -471,7 +631,42 @@ impl Engine {
             restarts: self.restarts.load(Ordering::Relaxed),
             game: self.games.game(RECENT_GAME, Instant::now()),
             quality,
+            monitors: self.monitor_status(),
         }
+    }
+
+    fn monitor_status(&self) -> Vec<MonitorReplay> {
+        let of = |id: &str, main: bool, sink: &Sink, stats: &VideoStats| MonitorReplay {
+            id: id.to_string(),
+            name: self.label(id),
+            main,
+            running: stats.running.load(Ordering::Relaxed),
+            problem: stats.problem.lock().unwrap().clone(),
+            replay_seconds: sink.replay_seconds() as f32,
+            clip_seconds: sink.clip_seconds() as f32,
+        };
+        let mut out = vec![of(&self.main_id(), true, &self.sink, &self.stats)];
+        out.extend(self.extras.iter().map(|e| of(&e.id, false, &e.sink, &e.stats)));
+        out
+    }
+}
+
+/// One monitor's clip of a save: the path and size written, or why not.
+fn save_one(t: &Target, seconds: u32) -> Result<(String, u64), String> {
+    match t.sink.clip_until(seconds, t.end) {
+        None if t.sink.replay_seconds() > 0.0 => Err("Nothing new since the last clip".into()),
+        None => Err("Nothing has been buffered yet".into()),
+        Some(clip) => match write_file(&t.path, &clip) {
+            Ok(bytes) => {
+                log!("saved clip {} ({bytes} bytes)", t.path.display());
+                Ok((t.path.display().to_string(), bytes))
+            }
+            Err(e) => {
+                log!("clip failed: {e}");
+                t.sink.clip_failed(&clip);
+                Err(format!("Couldn't save the clip: {e}"))
+            }
+        },
     }
 }
 
@@ -544,12 +739,17 @@ pub fn run(backend: Arc<dyn Backend>, input: impl BufRead + Send + 'static, mut 
     log!("engine started, version {}", env!("CARGO_PKG_VERSION"));
     let settings = Settings::default();
     let sink = Sink::new(settings.replay, settings.replay_seconds);
-    if let Some(ram) = total_ram_bytes() {
+    let ram_limit = total_ram_bytes().map(|ram| {
         let limit = replay_limit(ram);
         log!("replay buffer limited to {} MB", limit / 1_000_000);
-        sink.set_memory_limit(Some(limit.min(usize::MAX as u64) as usize));
-    }
+        limit.min(usize::MAX as u64) as usize
+    });
+    sink.set_memory_limit(ram_limit);
     let mut engine = Engine {
+        sinks: Sinks::new(vec![sink.clone()]),
+        extras: Vec::new(),
+        monitors: Vec::new(),
+        ram_limit,
         sink,
         backend,
         requested: settings.clone(),
@@ -586,7 +786,7 @@ pub fn run(backend: Arc<dyn Backend>, input: impl BufRead + Send + 'static, mut 
         let wait = next_status.saturating_duration_since(Instant::now());
         match commands_rx.recv_timeout(wait) {
             Ok(Command::Configure { settings }) => engine.configure(*settings),
-            Ok(Command::SaveClip { seconds, request }) => engine.save_clip(seconds, request),
+            Ok(Command::SaveClip { seconds, request, monitors }) => engine.save_clip(seconds, request, monitors),
             Ok(Command::StartRecording) => engine.start_recording(),
             Ok(Command::StopRecording) => engine.stop_recording(),
             Ok(Command::AddMarker) => {
@@ -640,6 +840,9 @@ pub fn run(backend: Arc<dyn Backend>, input: impl BufRead + Send + 'static, mut 
     }
     // Pipeline threads aren't joined here: if one is what's stuck, joining would hang the exit.
     engine.stats.running.store(false, Ordering::Relaxed);
+    for extra in &engine.extras {
+        extra.stats.running.store(false, Ordering::Relaxed);
+    }
     drop(engine);
     drop(events);
     let _ = writer.join();

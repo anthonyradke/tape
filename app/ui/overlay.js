@@ -29,6 +29,7 @@ function render() {
   $("k-short").textContent = s.hotkeys.shortClip;
   $("k-share").textContent = s.hotkeys.shareClip;
   $("b-share").hidden = !(s.shareServer && s.shareKey);
+  $("ov-monitors").innerHTML = monitorPicker();
   renderReplaySwitch();
   renderStatus(status);
 }
@@ -59,13 +60,16 @@ function renderStatus(s) {
   rec.textContent = s.recording ? clock(s.recordingSeconds) : "Off";
   $("p-rec-sub").textContent = s.recording ? bytes(s.recordingBytes) : "";
 
+  // From the monitors picked above: the longest of them, or less right after another clip.
+  const clip = clipSecondsPicked(s);
   $("b-clip").disabled = !s.replayOn;
-  $("b-clip-text").textContent = s.replayOn ? `Save last ${clock(Math.min(s.clipSeconds, s.replayTarget))}` : "Save clip";
+  $("b-clip-text").textContent = s.replayOn ? `Save last ${clock(Math.min(clip, s.replayTarget))}` : "Save clip";
   // What the short key saves right now: its length, or less right after another clip.
   const short = Math.min(view.settings.shortClipSeconds, s.replayTarget);
   $("b-short").disabled = !s.replayOn;
   $("b-share").disabled = !s.replayOn;
-  $("b-short-text").textContent = s.replayOn ? `Save last ${span(Math.min(s.clipSeconds, short))}` : "Save short clip";
+  $("b-short-text").textContent = s.replayOn ? `Save last ${span(Math.min(clip, short))}` : "Save short clip";
+  monitorPickerUpdate(s);
   $("b-rec").className = s.recording ? "btn big press stop" : "btn big press";
   $("b-rec-text").textContent = s.recording ? "Stop recording" : "Start recording";
 }

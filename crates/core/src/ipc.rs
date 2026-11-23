@@ -12,11 +12,17 @@ pub enum Command {
     /// `seconds` asks for at most that much, for the short clip key; None is the replay length.
     /// `request` is passed back in the `Saved` or `Error` it ends in, for the host to tell its own
     /// saves apart (the one it shares once saved). 0 when that doesn't matter.
+    ///
+    /// `monitors` are the output ids to take a clip from, each kept for replay; empty is the main
+    /// monitor alone. A clip comes from each, and exactly one `Saved` or clip `Error` answers the
+    /// request; the other monitors' files come as `Saved` with `extra` set.
     SaveClip {
         #[serde(default)]
         seconds: Option<u32>,
         #[serde(default)]
         request: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        monitors: Vec<String>,
     },
     StartRecording,
     StopRecording,
@@ -55,6 +61,23 @@ pub struct AudioSource {
     pub problem: Option<String>,
     /// Game audio with tape's own sounds left out.
     pub excludes_tape: bool,
+}
+
+/// One monitor whose replay is kept, for picking which to save from.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MonitorReplay {
+    /// Output id, as in `Monitor::id`.
+    pub id: String,
+    /// "Monitor 2", as the probe names it.
+    pub name: String,
+    /// The monitor in `Settings::monitor`, which is also recorded.
+    pub main: bool,
+    pub running: bool,
+    pub problem: Option<String>,
+    pub replay_seconds: f32,
+    /// How long a clip saved from it now would be.
+    pub clip_seconds: f32,
 }
 
 /// Things that went wrong without stopping anything, which show in clips as stutter or crackle.
@@ -123,6 +146,8 @@ pub struct Status {
     /// Where a clip saved now would go.
     pub game: String,
     pub quality: Quality,
+    /// Every monitor whose replay is kept, the main one first. Only that one while replay is off.
+    pub monitors: Vec<MonitorReplay>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -192,6 +217,10 @@ pub enum Event {
         /// A recording's earlier part, split off by a parameter change while recording goes on.
         #[serde(default)]
         part: bool,
+        /// Another monitor's clip from a save that saved from several. The request's answer is a
+        /// separate event, so this one gets no sound of its own.
+        #[serde(default)]
+        extra: bool,
     },
     /// The answer to `AddMarker`: how far into the recording's file it went, or None when no
     /// recording is being written.
@@ -225,11 +254,11 @@ mod tests {
     #[test]
     fn a_save_without_a_length_is_a_full_one() {
         let command: Command = serde_json::from_str(r#"{"cmd":"saveClip"}"#).unwrap();
-        assert!(matches!(command, Command::SaveClip { seconds: None, request: 0 }));
-        let command: Command = serde_json::from_str(r#"{"cmd":"saveClip","seconds":30,"request":4}"#).unwrap();
-        assert!(matches!(command, Command::SaveClip { seconds: Some(30), request: 4 }));
+        assert!(matches!(command, Command::SaveClip { seconds: None, request: 0, ref monitors } if monitors.is_empty()));
+        let command: Command = serde_json::from_str(r#"{"cmd":"saveClip","seconds":30,"request":4,"monitors":["a","b"]}"#).unwrap();
+        assert!(matches!(command, Command::SaveClip { seconds: Some(30), request: 4, ref monitors } if monitors.len() == 2));
         let event: Event = serde_json::from_str(r#"{"evt":"saved","kind":"clip","path":"a","bytes":1}"#).unwrap();
-        assert!(matches!(event, Event::Saved { request: 0, .. }));
+        assert!(matches!(event, Event::Saved { request: 0, extra: false, .. }));
     }
 
     #[test]

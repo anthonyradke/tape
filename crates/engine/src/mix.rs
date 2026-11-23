@@ -274,7 +274,7 @@ pub fn run(backend: &dyn Backend, settings: &Settings, ctx: &AudioContext) -> Re
                 queues[track].push_back(next);
                 for frame in encoders[track].encode(&pcm)? {
                     if let Some(pts) = queues[track].pop_front() {
-                        ctx.sink.audio(track, pts, frame);
+                        ctx.sinks.audio(track, pts, frame);
                     }
                 }
             }
@@ -406,7 +406,7 @@ mod tests {
     fn a_chosen_device_that_is_gone_is_stood_in_for_by_the_default_until_it_is_back() {
         let backend = Devices { chosen_present: false.into() };
         let ctx = AudioContext {
-            sink: tape_core::sink::Sink::new(true, 60),
+            sinks: Default::default(),
             clock: crate::backend::Clock::new(),
             stop: Default::default(),
             shared: Default::default(),

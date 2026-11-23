@@ -4,11 +4,14 @@
   let shown = 0;
   const scene = q.get("scene") || "replay";
   const settings = {
-    folder: "", monitor: "", resolution: 0, fps: 60, codec: "h264", bitrateMbps: 50, preset: "balanced", capture: "auto",
+    folder: "", monitor: "",
+    // ?kept=1 keeps the other two monitors' replay as well, with the main and Monitor 3 picked to save from.
+    replayMonitors: q.get("kept") ? ["\\\\.\\DISPLAY2", "\\\\.\\DISPLAY3"] : [], saveMonitors: q.get("kept") ? ["\\\\.\\DISPLAY1", "\\\\.\\DISPLAY3"] : [],
+    resolution: 0, fps: 60, codec: "h264", bitrateMbps: 50, preset: "balanced", capture: "auto",
     showCursor: true, replay: scene !== "off", replaySeconds: 120, shortClipSeconds: 30, systemAudio: "default", excludeTapeAudio: true, microphone: scene === "replay" ? "" : "mic-1",
     systemVolume: 100, micVolume: 100, separateTracks: false,
     shareServer: q.get("cloud") === "off" ? "" : "https://tape-clips.example.workers.dev", shareKey: q.get("cloud") === "off" ? "" : "not-a-real-key",
-    hotkeys: { saveClip: "Alt+F10", toggleRecording: "Alt+F9", toggleReplay: "Alt+Shift+F10", overlay: "Alt+Z", marker: "Alt+F8", shortClip: "Alt+F11", shareClip: "" }, sounds: true,
+    hotkeys: { saveClip: "Alt+F10", toggleRecording: "Alt+F9", toggleReplay: "Alt+Shift+F10", overlay: "Alt+Z", marker: "Alt+F8", shortClip: "Alt+F11", shareClip: "", saveAllMonitors: "", saveMonitor: q.get("kept") ? { "\\\\.\\DISPLAY3": "Alt+F3" } : {} }, sounds: true,
     perGame: { Fortnite: { replaySeconds: 300 }, "Counter-Strike 2": { bitrateMbps: 80 } },
   };
   const recording = scene === "recording";
@@ -77,7 +80,12 @@
       convertFileSrc: (path) => path,
       invoke: async (cmd, args) => {
         calls.push(cmd);
-        if (cmd === "view") return structuredClone(view);
+        if (cmd === "view") {
+          // What the engine reports for each monitor kept: Monitor 2 a little behind, as after a clip from it.
+          const ids = ["\\\\.\\DISPLAY1", ...view.settings.replayMonitors.filter((id) => id !== "\\\\.\\DISPLAY1")];
+          view.status.monitors = ids.map((id, i) => ({ id, name: view.probe.monitors.find((m) => m.id === id)?.name || id, main: i === 0, running: true, problem: null, replaySeconds: 87.4, clipSeconds: id.endsWith("2") ? 41 : 87.4 }));
+          return structuredClone(view);
+        }
         if (cmd === "save_settings") {
           view.settings = args.settings;
           view.replayRam = args.settings.bitrateMbps * 1e6 * 1.5 / 8 * (args.settings.replaySeconds + 3);

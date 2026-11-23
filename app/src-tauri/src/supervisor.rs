@@ -38,11 +38,12 @@ const ENGINE_STOP_LIMIT: Duration = Duration::from_secs(6);
 /// Clip saves the engine was asked for and hasn't answered (Saved or a clip Error) yet.
 static SAVES_OUT: AtomicU32 = AtomicU32::new(0);
 
-/// Asks the engine for a clip. With no engine to ask (it's restarting) or one that dies before
-/// answering, the save fails out loud like any other, rather than a key press doing nothing.
-pub fn save_clip(app: &AppHandle, seconds: Option<u32>, request: u64) {
+/// Asks the engine for a clip from each of `monitors` (output ids; empty for the main one). With
+/// no engine to ask (it's restarting) or one that dies before answering, the save fails out loud
+/// like any other, rather than a key press doing nothing.
+pub fn save_clip(app: &AppHandle, seconds: Option<u32>, request: u64, monitors: Vec<String>) {
     SAVES_OUT.fetch_add(1, Ordering::Relaxed);
-    if !state::send(app, &Command::SaveClip { seconds, request }) {
+    if !state::send(app, &Command::SaveClip { seconds, request, monitors }) {
         save_answered();
         clip_failed(app, "The engine is restarting, so the clip wasn't saved. Try again in a moment.".into(), request);
     }
@@ -367,9 +368,10 @@ fn handle(app: &AppHandle, event: Event, alarm: &mut Alarm) {
             *shared.probe.lock().unwrap() = *probe;
             let _ = app.emit("changed", ());
         }
-        Event::Saved { kind, path, request, part, .. } => {
-            // A part split off by a parameter change: the recording itself goes on.
-            if sounds && !part {
+        Event::Saved { kind, path, request, part, extra, .. } => {
+            // A part split off by a parameter change: the recording itself goes on. Another
+            // monitor's clip from the same save: that save has its own answer and sound.
+            if sounds && !part && !extra {
                 cue::play(if kind == SavedKind::Clip { Cue::ClipSaved } else { Cue::RecordingStopped });
             }
             // The gallery reloads on this, and the status that says it's finished is up to half a
@@ -383,7 +385,7 @@ fn handle(app: &AppHandle, event: Event, alarm: &mut Alarm) {
             }
             let _ = app.emit("saved", &path);
             let _ = app.emit("changed", ());
-            if kind == SavedKind::Clip {
+            if kind == SavedKind::Clip && !extra {
                 save_answered();
                 crate::share::clip_saved(app, request, path);
             }

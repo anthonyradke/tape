@@ -61,7 +61,7 @@ pub fn run(settings: &Settings, ctx: &VideoContext) -> Result<(), String> {
     super::com_init();
     raise_thread("Capture");
 
-    let mut output = gfx::find(&settings.monitor)?;
+    let mut output = if ctx.exact_monitor { gfx::find_exact(&settings.monitor)? } else { gfx::find(&settings.monitor)? };
     if !output.is_nvidia() {
         return Err(format!("{} is connected to {}, not an NVIDIA GPU", output.id, output.gpu));
     }
@@ -79,7 +79,7 @@ pub fn run(settings: &Settings, ctx: &VideoContext) -> Result<(), String> {
 
     ctx.stats.width.store(width, Ordering::Relaxed);
     ctx.stats.height.store(height, Ordering::Relaxed);
-    log!("video: {width}x{height} {} fps {:?} {} Mbps on {}", settings.fps, settings.codec, settings.bitrate_mbps, output.gpu);
+    log!("video: {} at {width}x{height} {} fps {:?} {} Mbps on {}", output.id, settings.fps, settings.codec, settings.bitrate_mbps, output.gpu);
 
     let mut use_graphics = settings.capture == CaptureMethod::Graphics;
     let mut capture: Option<Box<dyn Capture>> = None;
@@ -119,7 +119,7 @@ pub fn run(settings: &Settings, ctx: &VideoContext) -> Result<(), String> {
                 match opened {
                     Ok(c) => {
                         *ctx.stats.method.lock().unwrap() = c.method().to_string();
-                        log!("capture: {}", c.method());
+                        log!("capture of {}: {}", output.id, c.method());
                         capture = Some(c);
                         attempts = 0;
                     }

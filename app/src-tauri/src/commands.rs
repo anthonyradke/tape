@@ -259,7 +259,7 @@ pub fn view(app: AppHandle) -> View {
         .collect();
     games.sort_by_key(|name| name.to_lowercase());
     let view = View {
-        replay_ram: settings.replay_ram_bytes(),
+        replay_ram: settings.replay_ram_total(&main_monitor(&settings, &shared.probe.lock().unwrap())),
         status: shared.status.lock().unwrap().clone(),
         probe: shared.probe.lock().unwrap().clone(),
         health: shared.health.lock().unwrap().clone(),
@@ -305,14 +305,48 @@ pub fn save_settings(app: AppHandle, settings: Settings) -> View {
     view(app)
 }
 
+/// The main monitor's output id as the probe lists it: the chosen one while it's connected, else
+/// the primary, which is what capture falls back to. The engine works it out the same way.
+pub fn main_monitor(settings: &Settings, probe: &Probe) -> String {
+    let chosen = probe.monitors.iter().find(|m| !settings.monitor.is_empty() && m.id == settings.monitor);
+    let found = chosen.or_else(|| probe.monitors.iter().find(|m| m.primary)).or(probe.monitors.first());
+    found.map_or_else(|| settings.monitor.clone(), |m| m.id.clone())
+}
+
+/// Which monitors to save from, from the settings: the ones picked in the overlay or Settings,
+/// or every one kept for replay when `all`. Empty for the main monitor alone.
+fn monitors_to_save(app: &AppHandle, all: bool) -> Vec<String> {
+    let shared = app.state::<Shared>();
+    let settings = shared.settings.lock().unwrap().clone();
+    if settings.replay_monitors.is_empty() {
+        return Vec::new();
+    }
+    let main = main_monitor(&settings, &shared.probe.lock().unwrap());
+    if all {
+        settings.kept_monitors(&main)
+    } else {
+        settings.save_from(&main)
+    }
+}
+
 pub fn do_save_clip(app: &AppHandle) {
-    crate::supervisor::save_clip(app, None, 0);
+    crate::supervisor::save_clip(app, None, 0, monitors_to_save(app, false));
 }
 
 /// Only the last `short_clip_seconds`, through the same save as the full one.
 pub fn do_save_short_clip(app: &AppHandle) {
     let seconds = app.state::<Shared>().settings.lock().unwrap().short_clip_seconds;
-    crate::supervisor::save_clip(app, Some(seconds), 0);
+    crate::supervisor::save_clip(app, Some(seconds), 0, monitors_to_save(app, false));
+}
+
+/// A clip from every monitor kept for replay, whatever is picked.
+pub fn do_save_all_monitors(app: &AppHandle) {
+    crate::supervisor::save_clip(app, None, 0, monitors_to_save(app, true));
+}
+
+/// A clip from that monitor alone. One not kept for replay fails out loud, as a save does.
+pub fn do_save_monitor(app: &AppHandle, id: String) {
+    crate::supervisor::save_clip(app, None, 0, vec![id]);
 }
 
 pub fn do_toggle_recording(app: &AppHandle) {

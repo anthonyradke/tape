@@ -79,17 +79,20 @@ pub fn earlier_folder_in(videos: &Path, profile_videos: &Path) -> Option<PathBuf
 }
 
 /// The scheme NVIDIA uses, so tools and habits built around it keep working:
-/// "Fortnite 2026.10.08 - 22.14.44.26.DVR.mp4", without ".DVR" for a recording.
-pub fn file_name(game: &str, kind: ClipKind, when: DateTime<Local>) -> String {
+/// "Fortnite 2026.10.08 - 22.14.44.26.DVR.mp4", without ".DVR" for a recording. A clip from a
+/// monitor other than the main one says which after the time, "... 22.14.44.26 Monitor 2.DVR.mp4",
+/// so clips saved from several monitors at once sit side by side.
+pub fn file_name(game: &str, kind: ClipKind, when: DateTime<Local>, monitor: Option<&str>) -> String {
     let stamp = when.format("%Y.%m.%d - %H.%M.%S");
     let hundredths = when.nanosecond() / 10_000_000 % 100;
     let kind = if kind == ClipKind::Replay { ".DVR" } else { "" };
-    format!("{game} {stamp}.{hundredths:02}{kind}.mp4")
+    let monitor = monitor.map(clean).filter(|m| !m.is_empty()).map(|m| format!(" {m}")).unwrap_or_default();
+    format!("{game} {stamp}.{hundredths:02}{monitor}{kind}.mp4")
 }
 
 /// <root>\<game>\<file>, with a number added if that somehow exists already.
-pub fn output_path(root: &Path, game: &str, kind: ClipKind, when: DateTime<Local>) -> PathBuf {
-    unique(&root.join(game).join(file_name(game, kind, when)))
+pub fn output_path(root: &Path, game: &str, kind: ClipKind, when: DateTime<Local>, monitor: Option<&str>) -> PathBuf {
+    unique(&root.join(game).join(file_name(game, kind, when, monitor)))
 }
 
 /// Safe as both a folder name and the start of a file name. Empty if nothing usable is left.
@@ -180,17 +183,22 @@ mod tests {
 
     #[test]
     fn replay_clips_match_nvidias_names() {
-        assert_eq!(file_name("Fortnite", ClipKind::Replay, when()), "Fortnite 2026.10.08 - 22.14.44.26.DVR.mp4");
+        assert_eq!(file_name("Fortnite", ClipKind::Replay, when(), None), "Fortnite 2026.10.08 - 22.14.44.26.DVR.mp4");
     }
 
     #[test]
     fn recordings_leave_out_dvr() {
-        assert_eq!(file_name("Fortnite", ClipKind::Recording, when()), "Fortnite 2026.10.08 - 22.14.44.26.mp4");
+        assert_eq!(file_name("Fortnite", ClipKind::Recording, when(), None), "Fortnite 2026.10.08 - 22.14.44.26.mp4");
+    }
+
+    #[test]
+    fn a_clip_from_another_monitor_names_it_after_the_time() {
+        assert_eq!(file_name("Fortnite", ClipKind::Replay, when(), Some("Monitor 2")), "Fortnite 2026.10.08 - 22.14.44.26 Monitor 2.DVR.mp4");
     }
 
     #[test]
     fn clips_go_in_a_folder_for_the_game() {
-        let path = output_path(Path::new("/nonexistent/Tape"), "Lethal Company", ClipKind::Replay, when());
+        let path = output_path(Path::new("/nonexistent/Tape"), "Lethal Company", ClipKind::Replay, when(), None);
         assert_eq!(path, Path::new("/nonexistent/Tape/Lethal Company/Lethal Company 2026.10.08 - 22.14.44.26.DVR.mp4"));
     }
 

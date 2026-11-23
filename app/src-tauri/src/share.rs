@@ -560,7 +560,8 @@ const AFTER_CHIME: Duration = Duration::from_millis(600);
 pub fn save_and_share(app: &AppHandle) {
     let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
     WAITING.lock().unwrap().push((request, set_up(app)));
-    crate::supervisor::save_clip(app, None, request);
+    // The main monitor's alone: one clip makes one link.
+    crate::supervisor::save_clip(app, None, request, Vec::new());
 }
 
 #[tauri::command]

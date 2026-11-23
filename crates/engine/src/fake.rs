@@ -52,6 +52,8 @@ pub struct Fake {
     glitch_every: u32,
     /// Leaving tape's sounds out of game audio fails, as before Windows 10 2004.
     no_exclusion: bool,
+    /// Monitors to offer: "fake" (the primary), then "fake2" and up. At least one.
+    monitors: u32,
 }
 
 impl Fake {
@@ -73,6 +75,7 @@ impl Fake {
             drop_every: number("TAPE_FAKE_DROP_EVERY"),
             glitch_every: number("TAPE_FAKE_GLITCH_EVERY"),
             no_exclusion: number("TAPE_FAKE_NO_EXCLUSION") != 0,
+            monitors: number("TAPE_FAKE_MONITORS").max(1),
         }
     }
 }
@@ -138,14 +141,26 @@ impl Backend for Fake {
             codecs: vec![Codec::H264],
             limits: vec![CodecLimit { codec: Codec::H264, max_width: 4096, max_height: 4096 }],
             nvenc_error: None,
-            monitors: vec![Monitor { id: "fake".into(), name: "Fake monitor".into(), width: 640, height: 360, hz: 60, primary: true }],
+            monitors: self.monitors(),
             outputs: vec![AudioDevice { id: "out".into(), name: "Fake speakers".into() }],
             inputs: vec![AudioDevice { id: "in".into(), name: "Fake microphone".into() }],
             ..Probe::default()
         }
     }
 
+    fn monitors(&self) -> Vec<Monitor> {
+        (1..=self.monitors)
+            .map(|n| {
+                let id = if n == 1 { "fake".to_string() } else { format!("fake{n}") };
+                Monitor { id, name: format!("Monitor {n}"), width: 640, height: 360, hz: 60, primary: n == 1 }
+            })
+            .collect()
+    }
+
     fn run_video(&self, settings: &Settings, ctx: &VideoContext) -> Result<(), String> {
+        if ctx.exact_monitor && !self.monitors().iter().any(|m| m.id == settings.monitor) {
+            return Err(format!("{} is off or disconnected", settings.monitor));
+        }
         let mut format = VideoFormat { codec: Codec::H264, width: 640, height: 360, fps: settings.fps, config: vec![] };
         *ctx.stats.method.lock().unwrap() = "fake".into();
         ctx.stats.width.store(640, Ordering::Relaxed);

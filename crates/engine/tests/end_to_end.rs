@@ -640,3 +640,76 @@ fn the_probe_reports_ram_and_the_replay_limit() {
     assert!(ram > 0, "{probe}");
     assert!(limit > ram / 3 && limit < ram / 2, "40% of {ram}: {limit}");
 }
+
+#[test]
+fn clips_can_be_saved_from_other_monitors_kept_for_replay() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let mut e = Engine::start("monitors", &[("TAPE_FAKE_MONITORS", "3")]);
+    e.configure(json!({"replaySeconds": 5, "microphone": "", "replayMonitors": ["fake2", "fake3", "fake"]}));
+    let s = e.wait_status(20, "every monitor buffered", |s| {
+        let monitors = s["monitors"].as_array().unwrap();
+        monitors.len() == 3 && monitors.iter().all(|m| m["replaySeconds"].as_f64().unwrap() >= 5.0)
+    });
+    let ids: Vec<&str> = s["monitors"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["fake", "fake2", "fake3"], "the main one first and never twice");
+    assert_eq!(s["monitors"][0]["main"], true);
+    assert_eq!(s["monitors"][2]["name"], "Monitor 3");
+
+    e.send(json!({"cmd": "saveClip", "request": 3, "monitors": ["fake", "fake3"]}));
+    let first = e.wait(10, "answer", |ev| ev["evt"] == "saved" || ev["evt"] == "error");
+    let second = e.wait(10, "other monitor's clip", |ev| ev["evt"] == "saved" || ev["evt"] == "error");
+    assert_eq!((&first["evt"], &first["request"], &first["extra"]), (&json!("saved"), &json!(3), &json!(false)), "{first}");
+    assert_eq!((&second["evt"], &second["extra"]), (&json!("saved"), &json!(true)), "{second}");
+    let main = saved(&first);
+    let other = saved(&second);
+    let (main_name, other_name) = (main.file_name().unwrap().to_str().unwrap(), other.file_name().unwrap().to_str().unwrap());
+    assert!(!main_name.contains("Monitor"), "{main_name}");
+    assert_eq!(other_name, main_name.replace(".DVR.mp4", " Monitor 3.DVR.mp4"), "named alike, so they sort together");
+    for path in [&main, &other] {
+        let info = probe(path);
+        assert!((5.0..=6.5).contains(&seconds(&info)), "{}", path.display());
+        assert_eq!(info["streams"].as_array().unwrap().len(), 2, "every monitor's clip has the sound");
+        decode_clean(path);
+    }
+
+    // Each monitor has its own cut: Monitor 2 still has all of its buffer.
+    e.send(json!({"cmd": "saveClip", "monitors": ["fake2"]}));
+    let event = e.wait(10, "monitor 2 clip", |ev| ev["evt"] == "saved" || ev["evt"] == "error");
+    assert_eq!((&event["evt"], &event["extra"]), (&json!("saved"), &json!(false)), "{event}");
+    assert!(saved(&event).to_str().unwrap().ends_with(" Monitor 2.DVR.mp4"));
+    assert!(seconds(&probe(&saved(&event))) >= 5.0);
+
+    e.send(json!({"cmd": "saveClip", "request": 9, "monitors": ["fake9"]}));
+    let event = e.wait(10, "refusal", |ev| ev["evt"] == "saved" || ev["evt"] == "error");
+    assert_eq!((&event["evt"], &event["clip"], &event["request"]), (&json!("error"), &json!(true), &json!(9)), "{event}");
+    assert!(event["message"].as_str().unwrap().contains("isn't kept"), "{event}");
+
+    e.configure(json!({"replaySeconds": 5, "microphone": "", "replayMonitors": ["fake3"]}));
+    e.wait_status(10, "Monitor 2 let go", |s| {
+        let ids: Vec<&str> = s["monitors"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+        ids == ["fake", "fake3"]
+    });
+    e.configure(json!({"replay": false, "microphone": "", "replayMonitors": ["fake3"]}));
+    e.wait_status(10, "only the main one with replay off", |s| s["monitors"].as_array().unwrap().len() == 1);
+}
+
+#[test]
+fn a_kept_monitor_that_is_not_connected_is_reported_and_leaves_the_main_one_alone() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let mut e = Engine::start("monitor-gone", &[]);
+    e.configure(json!({"replaySeconds": 5, "microphone": "", "replayMonitors": ["gone"]}));
+    let s = e.wait_status(20, "main buffered, other failing", |s| {
+        s["replaySeconds"].as_f64().unwrap() >= 5.0 && s["monitors"][1]["problem"].as_str().is_some_and(|p| p.contains("off or disconnected"))
+    });
+    assert_eq!(s["video"]["running"], true);
+    assert_eq!(s["video"]["problem"], Value::Null);
+    e.send(json!({"cmd": "saveClip", "monitors": ["fake", "gone"]}));
+    let first = e.wait(10, "main clip", |ev| ev["evt"] == "saved" || ev["evt"] == "error");
+    assert_eq!((&first["evt"], &first["extra"]), (&json!("saved"), &json!(false)), "{first}");
+    let second = e.wait(10, "the other's failure", |ev| ev["evt"] == "saved" || ev["evt"] == "error");
+    assert_eq!((&second["evt"], &second["clip"]), (&json!("error"), &json!(false)), "only reported: the save worked {second}");
+}

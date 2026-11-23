@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tape_core::game::Foreground;
-use tape_core::ipc::{AudioSource, Probe};
+use tape_core::ipc::{AudioSource, Monitor, Probe};
 use tape_core::settings::Settings;
 use tape_core::sink::Sink;
 
@@ -74,6 +74,9 @@ pub struct VideoContext {
     /// takes a new one without starting over, so the replay buffer carries on. 0 means the one in
     /// the settings the pipeline started with.
     pub bitrate_mbps: Arc<AtomicU32>,
+    /// Capture `Settings::monitor` or nothing: set for the other monitors kept for replay, which
+    /// mustn't fall back to the primary one while theirs is unplugged, as the main one does.
+    pub exact_monitor: bool,
 }
 
 #[derive(Default)]
@@ -90,9 +93,35 @@ pub struct AudioShared {
     pub mic_glitches: AtomicU64,
 }
 
+/// Where audio goes: the main monitor's sink and those of the other monitors kept for replay,
+/// which all get the same sound. The list changes while the audio thread runs, so keeping
+/// another monitor doesn't reopen any device.
+#[derive(Default)]
+pub struct Sinks(Mutex<Vec<Arc<Sink>>>);
+
+impl Sinks {
+    pub fn new(sinks: Vec<Arc<Sink>>) -> Arc<Sinks> {
+        Arc::new(Sinks(Mutex::new(sinks)))
+    }
+
+    pub fn set(&self, sinks: Vec<Arc<Sink>>) {
+        *self.0.lock().unwrap() = sinks;
+    }
+
+    pub fn audio(&self, track: usize, pts: i64, data: Vec<u8>) {
+        let sinks = self.0.lock().unwrap().clone();
+        if let Some((last, others)) = sinks.split_last() {
+            for sink in others {
+                sink.audio(track, pts, data.clone());
+            }
+            last.audio(track, pts, data);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AudioContext {
-    pub sink: Arc<Sink>,
+    pub sinks: Arc<Sinks>,
     pub clock: Clock,
     pub stop: Arc<AtomicBool>,
     pub shared: Arc<AudioShared>,
@@ -138,6 +167,10 @@ pub enum Source {
 
 pub trait Backend: Send + Sync + 'static {
     fn probe(&self) -> Probe;
+    /// The monitors as `probe` lists them, without asking the GPU anything else.
+    fn monitors(&self) -> Vec<Monitor> {
+        self.probe().monitors
+    }
     /// Blocks until `ctx.stop` is set or the pipeline fails.
     fn run_video(&self, settings: &Settings, ctx: &VideoContext) -> Result<(), String>;
     fn open_audio(&self, source: Source, device: &str, clock: Clock) -> Result<Box<dyn AudioInput>, String>;

@@ -165,7 +165,7 @@ fn check_encode(out: &mut String, settings: &Settings, codec: Codec, label: &str
     let stop = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(VideoStats::default());
     let clock = Clock::new();
-    let ctx = VideoContext { sink: sink.clone(), clock, stop: stop.clone(), stats: stats.clone(), bitrate_mbps: Default::default() };
+    let ctx = VideoContext { sink: sink.clone(), clock, stop: stop.clone(), stats: stats.clone(), bitrate_mbps: Default::default(), exact_monitor: false };
     let thread = {
         let settings = settings.clone();
         std::thread::spawn(move || super::video::run(&settings, &ctx))
@@ -180,7 +180,7 @@ fn check_encode(out: &mut String, settings: &Settings, codec: Codec, label: &str
     });
     let audio_thread = {
         let settings = settings.clone();
-        let ctx = AudioContext { sink: sink.clone(), clock, stop: stop.clone(), shared };
+        let ctx = AudioContext { sinks: crate::backend::Sinks::new(vec![sink.clone()]), clock, stop: stop.clone(), shared };
         std::thread::spawn(move || mix::run(&Windows, &settings, &ctx))
     };
     std::thread::sleep(Duration::from_secs(ENCODE_SECONDS));

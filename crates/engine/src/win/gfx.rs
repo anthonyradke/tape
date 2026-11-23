@@ -119,6 +119,14 @@ pub fn find(id: &str) -> Result<OutputInfo, String> {
     Ok(all.swap_remove(at))
 }
 
+/// That monitor and no other, for one kept for replay beside the main one: falling back to the
+/// primary would duplicate an output the main pipeline may already have.
+pub fn find_exact(id: &str) -> Result<OutputInfo, String> {
+    let mut all = outputs()?;
+    let at = all.iter().position(|o| o.id == id).ok_or_else(|| format!("{id} is off or disconnected"))?;
+    Ok(all.swap_remove(at))
+}
+
 pub enum Current {
     Found(OutputInfo),
     /// Off, asleep or unplugged.

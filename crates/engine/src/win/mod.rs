@@ -15,7 +15,7 @@ mod wasapi;
 use std::path::PathBuf;
 
 use tape_core::game::Foreground;
-use tape_core::ipc::Probe;
+use tape_core::ipc::{Monitor, Probe};
 use tape_core::packet::Codec;
 use tape_core::settings::Settings;
 use windows::core::PWSTR;
@@ -126,6 +126,11 @@ impl Backend for Windows {
         probe.outputs = wasapi::devices(Source::System);
         probe.inputs = wasapi::devices(Source::Mic);
         probe
+    }
+
+    fn monitors(&self) -> Vec<Monitor> {
+        com_init();
+        gfx::outputs().map(|outputs| outputs.iter().enumerate().map(|(i, o)| o.monitor(i)).collect()).unwrap_or_default()
     }
 
     fn run_video(&self, settings: &Settings, ctx: &VideoContext) -> Result<(), String> {

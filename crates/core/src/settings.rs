@@ -34,6 +34,10 @@ pub struct Hotkeys {
     pub share_clip: String,
     /// Marks a moment in a recording.
     pub marker: String,
+    /// Saves a clip from every monitor kept for instant replay at once.
+    pub save_all_monitors: String,
+    /// Keys that save a clip from one monitor, by output id. Only monitors kept for replay count.
+    pub save_monitor: BTreeMap<String, String>,
 }
 
 impl Default for Hotkeys {
@@ -50,6 +54,9 @@ impl Default for Hotkeys {
             share_clip: String::new(),
             // Next to record. ShadowPlay had it for broadcasting, which the NVIDIA app dropped.
             marker: "Alt+F8".into(),
+            // Only of use with more than one monitor kept, so unbound.
+            save_all_monitors: String::new(),
+            save_monitor: BTreeMap::new(),
         }
     }
 }
@@ -73,8 +80,15 @@ pub const NO_DEVICE: &str = "";
 pub struct Settings {
     /// Empty means Videos\Tape. Clips go in a folder per game under it.
     pub folder: String,
-    /// Output device name, empty for the primary monitor.
+    /// Output device name, empty for the primary monitor. It's the one recorded, and where the
+    /// overlay opens.
     pub monitor: String,
+    /// Other monitors (output ids) whose last `replay_seconds` are kept as well, each with a
+    /// capture and encoder of its own, so a clip can be saved from any of them.
+    pub replay_monitors: Vec<String>,
+    /// The monitors Save clip and Save short clip take a clip from, by output id. Ones not kept
+    /// (any more) are passed over; none left means the main one. See `save_from`.
+    pub save_monitors: Vec<String>,
     /// Output size in pixels along the short edge, as in 1440p, 0 for the monitor's own resolution.
     /// Can be above the monitor's, which upscales.
     pub resolution: u32,
@@ -117,6 +131,8 @@ impl Default for Settings {
         Settings {
             folder: String::new(),
             monitor: String::new(),
+            replay_monitors: Vec::new(),
+            save_monitors: Vec::new(),
             resolution: 0,
             fps: 60,
             codec: Codec::H264,
@@ -144,6 +160,9 @@ impl Default for Settings {
 }
 
 pub const AUDIO_KBPS: u32 = 192;
+/// Most other monitors kept for replay. Each is a capture and an encoder session more; GeForce
+/// drivers allow eight sessions, and sharing a clip uses one too.
+pub const MAX_REPLAY_MONITORS: usize = 4;
 /// The mixer waits this much longer for the mic at most, so it's kept short.
 pub const MAX_MIC_DELAY_MS: u32 = 300;
 /// Peak bitrate as a multiple of the target; the encoder runs VBR.
@@ -208,12 +227,41 @@ impl Settings {
             })
             .filter(|(name, _)| !name.is_empty())
             .collect();
+        self.replay_monitors = distinct(std::mem::take(&mut self.replay_monitors));
+        self.replay_monitors.truncate(MAX_REPLAY_MONITORS);
+        self.save_monitors = distinct(std::mem::take(&mut self.save_monitors));
+        self.hotkeys.save_monitor.retain(|id, key| !id.trim().is_empty() && !key.trim().is_empty());
         self.share_server = self.share_server.trim().trim_end_matches('/').to_string();
         self.share_key = self.share_key.trim().to_string();
         self
     }
 
-    /// Worst-case RAM for the replay buffer, for showing next to the length setting.
+    /// Every monitor whose replay is kept, by output id: `main` (the main monitor's id as the
+    /// probe has it) first, then the others.
+    pub fn kept_monitors(&self, main: &str) -> Vec<String> {
+        let mut kept = vec![main.to_string()];
+        kept.extend(self.replay_monitors.iter().filter(|id| *id != main).cloned());
+        kept
+    }
+
+    /// The monitors a save takes clips from: `save_monitors` less any not kept, or the main one
+    /// when that leaves none.
+    pub fn save_from(&self, main: &str) -> Vec<String> {
+        let kept = self.kept_monitors(main);
+        let chosen: Vec<String> = self.save_monitors.iter().filter(|id| kept.contains(id)).cloned().collect();
+        if chosen.is_empty() {
+            vec![main.to_string()]
+        } else {
+            chosen
+        }
+    }
+
+    /// Worst-case RAM for every monitor's replay buffer together.
+    pub fn replay_ram_total(&self, main: &str) -> u64 {
+        self.replay_ram_bytes() * self.kept_monitors(main).len() as u64
+    }
+
+    /// Worst-case RAM for one monitor's replay buffer, for showing next to the length setting.
     pub fn replay_ram_bytes(&self) -> u64 {
         let tracks = if self.separate_tracks { 2 } else { 1 };
         let audio = (AUDIO_KBPS * tracks) as f64 * 1000.0;
@@ -282,6 +330,18 @@ impl Settings {
             || self.microphone != other.microphone
             || self.separate_tracks != other.separate_tracks
     }
+}
+
+/// Trimmed, without blanks or repeats, in the order given.
+fn distinct(ids: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in ids {
+        let id = id.trim().to_string();
+        if !id.is_empty() && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 type Map = serde_json::Map<String, serde_json::Value>;
@@ -491,5 +551,34 @@ mod tests {
         assert!(a.audio_differs(&Settings { microphone: "x".into(), ..a.clone() }));
         assert!(a.audio_differs(&Settings { exclude_tape_audio: false, ..a.clone() }));
         assert!(!a.audio_differs(&Settings { mic_volume: 50, mic_delay_ms: 80, ..a.clone() }));
+    }
+
+    #[test]
+    fn saves_take_only_kept_monitors_and_fall_back_to_the_main_one() {
+        let s = Settings {
+            replay_monitors: vec![" B ".into(), "A".into(), "B".into(), "".into()],
+            save_monitors: vec!["C".into(), "B".into()],
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(s.replay_monitors, ["B", "A"]);
+        // The main one is never kept twice, whichever list names it.
+        assert_eq!(s.kept_monitors("A"), ["A", "B"]);
+        assert_eq!(s.save_from("A"), ["B"]);
+        let none = Settings { save_monitors: vec!["C".into()], ..s.clone() };
+        assert_eq!(none.save_from("A"), ["A"]);
+        assert_eq!(s.replay_ram_total("A"), s.replay_ram_bytes() * 2);
+        assert!(!s.restarts_video(&Settings { replay_monitors: vec![], save_monitors: vec![], ..s.clone() }));
+    }
+
+    #[test]
+    fn monitor_keys_load_and_drop_blanks() {
+        let (s, dropped) = lenient(r#"{"hotkeys": {"saveClip": "F8", "saveMonitor": {"\\\\.\\DISPLAY2": "Alt+F2", "x": ""}}}"#);
+        assert!(!dropped);
+        let s = s.normalized();
+        assert_eq!(s.hotkeys.save_clip, "F8");
+        assert_eq!(s.hotkeys.save_monitor.len(), 1);
+        assert_eq!(s.hotkeys.save_monitor[r"\\.\DISPLAY2"], "Alt+F2");
+        assert_eq!(s.hotkeys.save_all_monitors, "");
     }
 }

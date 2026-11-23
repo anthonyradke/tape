@@ -21,6 +21,7 @@ function renderSettings() {
   const html = [];
   html.push(`<section class="sec"><h3>Video</h3><div class="card">
     ${monitors.length > 1 ? row("Monitor", select("monitor", monitors, s.monitor)) : ""}
+    ${keepRows()}
     ${row("Resolution", select("resolution", heights, s.resolution))}
     ${upscaleNote()}
     ${row("Frame rate", select("fps", FPS.map((f) => [f, `${f} fps`]), s.fps))}
@@ -34,7 +35,9 @@ function renderSettings() {
   html.push(`<section class="sec"><h3>Instant replay</h3><div class="card">
     ${row("Keep the last", select("replaySeconds", LENGTHS, s.replaySeconds))}
     ${row("Short clip", select("shortClipSeconds", shortLengths(), s.shortClipSeconds))}
-    <p class="note">Held in memory, never written to disk until you save. Uses up to ${bytes(view.replayRam)} of RAM at this bitrate.</p>
+    ${keptMonitors().length > 1 ? row("Save from", monitorPicker()) : ""}
+    ${keptMonitors().length > 1 ? `<p class="note">Save clip and Save short clip, by key, here or in the overlay, save a clip from each monitor picked. Each is its own file, named with the monitor unless it's the main one.</p>` : ""}
+    <p class="note">Held in memory, never written to disk until you save. Uses up to ${bytes(view.replayRam)} of RAM at this bitrate${keptMonitors().length > 1 ? `, for ${keptMonitors().length} monitors` : ""}.</p>
     ${replayLimitNote()}
   </div></section>`);
 
@@ -56,7 +59,7 @@ function renderSettings() {
   </div></section>`);
 
   html.push(`<section class="sec"><h3>Keys</h3><div class="card">
-    ${KEYS.map(([k, label]) => row(label, `<button class="keycap ${taken.includes(s.hotkeys[k]) ? "taken" : ""}" data-hotkey="${k}">${esc(s.hotkeys[k] || "None")}</button>`)).join("")}
+    ${keyRows().map(([k, label]) => row(esc(label), `<button class="keycap ${taken.includes(keyOf(s.hotkeys, k)) ? "taken" : ""}" data-hotkey="${esc(k)}">${esc(keyOf(s.hotkeys, k) || "None")}</button>`)).join("")}
     ${s.hotkeys.shareClip && !(s.shareServer && s.shareKey) ? `<p class="note warn">Save and copy link needs a share server, set under Sharing. Until then it only saves the clip.</p>` : ""}
     <p class="note">Add marker marks a moment while recording. Players that show chapters, like VLC and mpv, list the markers.</p>
     ${taken.length ? `<p class="note warn">${esc(taken.join(", "))} ${taken.length > 1 ? "are" : "is"} in use by another app.</p>` : ""}
@@ -83,6 +86,57 @@ function renderSettings() {
   $("settings").innerHTML = html.join("");
   scroller.scrollTop = top;
 }
+
+// One switch per other monitor, to keep its replay as well as the main one's.
+function keepRows() {
+  const s = view.settings;
+  const main = currentMonitor();
+  const others = view.probe.monitors.filter((m) => m.id !== main?.id);
+  // A monitor kept but unplugged stays on the list, so it can be turned off.
+  const gone = s.replayMonitors.filter((id) => id !== main?.id && !view.probe.monitors.some((m) => m.id === id));
+  if (!others.length && !gone.length) return "";
+  const rows = [
+    ...others.map((m) => row(`Also keep ${esc(m.name)}`, `<button class="toggle ${s.replayMonitors.includes(m.id) ? "on" : ""}" data-keep="${esc(m.id)}" role="switch" aria-checked="${s.replayMonitors.includes(m.id)}" aria-label="Also keep ${esc(m.name)}"></button>`)),
+    ...gone.map((id) => row("Also keep a monitor that isn't connected", `<button class="toggle on" data-keep="${esc(id)}" role="switch" aria-checked="true" aria-label="Also keep the monitor that isn't connected"></button>`)),
+  ];
+  return `${rows.join("")}
+    <p class="note">Keeps instant replay of that monitor too, so clips can be saved from it. Each one is captured and encoded alongside ${esc(main?.name || "the main monitor")}, which is more work for the GPU, and needs as much RAM again. Only the main monitor is recorded.</p>`;
+}
+
+// Turns keeping a monitor's replay on or off. Off also drops it from Save from and its key.
+document.addEventListener("click", (e) => {
+  const button = e.target.closest("[data-keep]");
+  if (!button) return;
+  const id = button.dataset.keep;
+  save((s) => {
+    if (s.replayMonitors.includes(id)) {
+      s.replayMonitors = s.replayMonitors.filter((x) => x !== id);
+      s.saveMonitors = s.saveMonitors.filter((x) => x !== id);
+      delete s.hotkeys.saveMonitor[id];
+    } else {
+      s.replayMonitors = [...s.replayMonitors, id];
+    }
+  });
+});
+
+// The keys to show: the usual ones, plus a key per monitor and one for all of them once there's
+// more than one monitor kept. Per-monitor names are "mon:<output id>".
+function keyRows() {
+  const kept = keptMonitors();
+  if (kept.length < 2) return KEYS;
+  const [first, ...rest] = KEYS;
+  return [first, ["saveAllMonitors", "Save clip, all monitors"], ...kept.map((m) => [`mon:${m.id}`, `Save clip, ${m.name}`]), ...rest];
+}
+
+const keyOf = (keys, name) => (name.startsWith("mon:") ? keys.saveMonitor[name.slice(4)] : keys[name]) || "";
+
+function setKey(keys, name, value) {
+  if (!name.startsWith("mon:")) keys[name] = value;
+  else if (value) keys.saveMonitor[name.slice(4)] = value;
+  else delete keys.saveMonitor[name.slice(4)];
+}
+
+const keyNames = (keys) => [...Object.keys(keys).filter((k) => k !== "saveMonitor"), ...Object.keys(keys.saveMonitor).map((id) => `mon:${id}`)];
 
 // Windows can only leave tape out of the default device's mix, and only from Windows 10 2004 on.
 function exclusionNote() {
@@ -318,6 +372,7 @@ function renderStatus(s) {
   $("quality").textContent = qualityText(s);
 
   $("b-clip").disabled = !s.replayOn;
+  monitorPickerUpdate(s);
   const button = $("b-rec");
   button.className = s.recording ? "btn big press stop" : "btn big press";
   $("b-rec-text").textContent = s.recording ? "Stop recording" : "Start recording";
@@ -457,10 +512,10 @@ async function listenForKey(button, name) {
       await save((s) => {
         // A key does one thing: taking it for this action takes it off any other, which would
         // otherwise lose it at registration and show up as held by another app.
-        for (const other of Object.keys(s.hotkeys)) {
-          if (other !== name && value && (s.hotkeys[other] || "").toLowerCase() === value.toLowerCase()) s.hotkeys[other] = "";
+        for (const other of keyNames(s.hotkeys)) {
+          if (other !== name && value && keyOf(s.hotkeys, other).toLowerCase() === value.toLowerCase()) setKey(s.hotkeys, other, "");
         }
-        s.hotkeys[name] = value;
+        setKey(s.hotkeys, name, value);
       });
   };
   const onKey = (e) => {

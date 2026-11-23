@@ -103,6 +103,67 @@ const currentMonitor = () => {
   return p.monitors.find((m) => m.id === s.monitor) || p.monitors.find((m) => m.primary) || p.monitors[0];
 };
 
+// Every monitor whose replay is kept, the main one first, as `kept_monitors` in settings.rs has
+// it. `live` is the engine's report on it, once there is one.
+function keptMonitors() {
+  const { settings: s, probe: p } = view;
+  const main = currentMonitor();
+  if (!main) return [];
+  const live = new Map((view.status.monitors || []).map((m) => [m.id, m]));
+  const ids = [main.id, ...s.replayMonitors.filter((id) => id !== main.id)];
+  return ids.map((id, i) => ({ id, name: p.monitors.find((m) => m.id === id)?.name || "Monitor (not connected)", main: i === 0, live: live.get(id) }));
+}
+
+// The monitors Save clip takes a clip from, as `save_from` in settings.rs has it.
+function saveFrom() {
+  const kept = keptMonitors().map((m) => m.id);
+  const chosen = view.settings.saveMonitors.filter((id) => kept.includes(id));
+  return chosen.length ? chosen : kept.slice(0, 1);
+}
+
+// How long a clip saved now would be: the longest of the monitors picked.
+function clipSecondsPicked(status) {
+  const picked = saveFrom();
+  const from = (status.monitors || []).filter((m) => picked.includes(m.id)).map((m) => m.clipSeconds);
+  return from.length ? Math.max(...from) : status.clipSeconds;
+}
+
+// The "Save from" buttons, one per monitor kept, for when there's more than one to pick from.
+// `monitorPickerUpdate` keeps their lengths current without rebuilding them under a click.
+function monitorPicker() {
+  const kept = keptMonitors();
+  if (kept.length < 2) return "";
+  const picked = saveFrom();
+  return `<div class="mon-pick" role="group" aria-label="Save from">${kept
+    .map((m) => {
+      const on = picked.includes(m.id);
+      return `<button class="mon ${on ? "on" : ""}" data-save-from="${esc(m.id)}" aria-pressed="${on}">${esc(m.name)}<small data-mon-len="${esc(m.id)}"></small></button>`;
+    })
+    .join("")}</div>`;
+}
+
+function monitorPickerUpdate(status) {
+  for (const el of document.querySelectorAll("[data-mon-len]")) {
+    const m = (status.monitors || []).find((x) => x.id === el.dataset.monLen);
+    const trouble = !status.replayOn ? "" : !m ? "Starting" : m.problem || (!m.running ? "Starting" : "");
+    el.textContent = !status.replayOn ? "" : trouble ? "!" : span(Math.min(m.clipSeconds, status.replayTarget));
+    el.className = trouble ? "warn" : "";
+    el.parentElement.title = trouble || (m ? `A clip from ${m.name} now would be ${span(Math.min(m.clipSeconds, status.replayTarget))}` : "");
+  }
+}
+
+// Picking a monitor to save from, or unpicking one. At least one stays picked.
+document.addEventListener("click", (e) => {
+  const button = e.target.closest("[data-save-from]");
+  if (!button) return;
+  const id = button.dataset.saveFrom;
+  const picked = saveFrom();
+  const next = picked.includes(id) ? picked.filter((x) => x !== id) : [...picked, id];
+  if (!next.length) return;
+  const order = keptMonitors().map((m) => m.id);
+  save((s) => (s.saveMonitors = next.sort((a, b) => order.indexOf(a) - order.indexOf(b))));
+});
+
 // The largest frame the GPU's encoder takes for the chosen format, from the probe, if it said.
 const codecLimit = () => view.probe.limits?.find((l) => l.codec === view.settings.codec);
 
@@ -413,10 +474,12 @@ const Gallery = (() => {
     return link ? `<span class="shared" title="Shared. The link works for ${Cloud.left(link.expires)} more.">Link · ${Cloud.left(link.expires)}</span>` : "";
   }
 
-  // A name the user gave it, or null for the automatic "<game> <date> - <time>" (and its trims).
-  const AUTO_NAME = /\d{4}\.\d\d\.\d\d - \d\d\.\d\d\.\d\d\.\d\d( trim( \d+)?)?( \(\d+\))?$/;
+  // A name the user gave it, or null for the automatic "<game> <date> - <time>", with the monitor
+  // it's from when that isn't the main one (and its trims).
+  const AUTO_NAME = /\d{4}\.\d\d\.\d\d - \d\d\.\d\d\.\d\d\.\d\d( (Monitor \d+))?( trim( \d+)?)?( \(\d+\))?$/;
   const stem = (c) => c.name.replace(/(\.DVR)?\.mp4$/i, "");
   const customName = (c) => (AUTO_NAME.test(stem(c)) ? null : stem(c));
+  const monitorOf = (c) => stem(c).match(AUTO_NAME)?.[2] || null;
 
   const card = (c) => `<button class="tile" data-play="${esc(c.path)}" title="${esc(c.name)}">
       <span class="thumb">${c.thumb ? `<img src="${esc(convertFileSrc(c.thumb))}" alt="" loading="lazy">` : ""}
@@ -425,7 +488,7 @@ const Gallery = (() => {
         ${c.starred ? `<span class="star-badge" title="Starred">${STAR}</span>` : ""}
         ${linkBadge(c)}</span>
       <span class="title">${esc(customName(c) || c.game)}</span>
-      <span class="meta">${customName(c) ? `${esc(c.game)} · ` : ""}${when(c.modified)} · ${bytes(c.bytes)}</span>
+      <span class="meta">${customName(c) ? `${esc(c.game)} · ` : ""}${monitorOf(c) ? `${esc(monitorOf(c))} · ` : ""}${when(c.modified)} · ${bytes(c.bytes)}</span>
     </button>`;
 
   function cloudChip() {

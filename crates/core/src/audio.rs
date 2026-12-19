@@ -21,22 +21,43 @@ const DRIFT_SMOOTHING: f64 = 0.05;
 pub const MIX_DELAY: i64 = 7200;
 const MAX_BUFFERED: usize = 48_000 * 4;
 
+/// Past this a level is garbage from a driver rather than sound. Scaled by any volume it stays
+/// finite, which the status needs: JSON has no infinity and writes null instead.
+const MAX_PEAK: f32 = 1000.0;
+
+/// Silence in place of the NaN and infinity a broken driver can deliver. One would otherwise
+/// spread to its neighbors in the resampler and to the other source in the mix.
+fn finite(s: f32) -> f32 {
+    if s.is_finite() { s } else { 0.0 }
+}
+
 /// Interleaved input of any channel count to interleaved stereo, using standard WAV channel
-/// order (FL FR FC LFE BL BR SL SR).
+/// order (FL FR FC LFE BL BR SL SR), or FL FR BL BR for four channels. Samples that aren't numbers
+/// come out silent.
 pub fn to_stereo(input: &[f32], channels: usize, out: &mut Vec<f32>) {
+    /// How much of a center, side or back channel goes into each front one.
+    const SIDE: f32 = std::f32::consts::FRAC_1_SQRT_2;
     match channels {
         0 => {}
         1 => {
             for &s in input {
-                out.extend_from_slice(&[s, s]);
+                out.extend_from_slice(&[finite(s); 2]);
             }
         }
-        2 => out.extend_from_slice(input),
+        2 => out.extend(input.iter().map(|&s| finite(s))),
+        // Quad has no center or LFE: its third and fourth channels are the back pair.
+        4 => {
+            let norm = 1.0 / (1.0 + SIDE);
+            for f in input.as_chunks::<4>().0 {
+                let left = finite(f[0]) + finite(f[2]) * SIDE;
+                let right = finite(f[1]) + finite(f[3]) * SIDE;
+                out.extend_from_slice(&[left * norm, right * norm]);
+            }
+        }
         _ => {
-            const SIDE: f32 = std::f32::consts::FRAC_1_SQRT_2;
             let norm = 1.0 / (1.0 + SIDE + SIDE);
             for f in input.chunks_exact(channels) {
-                let get = |i: usize| f.get(i).copied().unwrap_or(0.0);
+                let get = |i: usize| f.get(i).copied().map_or(0.0, finite);
                 let center = get(2) * SIDE;
                 let left = get(0) + center + (get(4) + get(6)) * SIDE;
                 let right = get(1) + center + (get(5) + get(7)) * SIDE;
@@ -272,7 +293,7 @@ impl Timeline {
 
 pub fn add_scaled(dst: &mut [f32], src: &[f32], gain: f32) {
     for (d, s) in dst.iter_mut().zip(src) {
-        *d += s * gain;
+        *d += finite(s * gain);
     }
 }
 
@@ -287,8 +308,9 @@ pub fn limit(samples: &mut [f32]) {
     }
 }
 
+/// The loudest sample, always a finite number.
 pub fn peak(samples: &[f32]) -> f32 {
-    samples.iter().fold(0.0, |p, s| p.max(s.abs()))
+    samples.iter().filter(|s| s.is_finite()).fold(0.0f32, |p, s| p.max(s.abs())).min(MAX_PEAK)
 }
 
 pub fn to_i16(samples: &[f32], out: &mut Vec<u8>) {
@@ -437,6 +459,40 @@ mod tests {
         out.clear();
         to_stereo(&[1.0; 6], 6, &mut out);
         assert!(out[0] <= 1.0 && out[1] <= 1.0);
+    }
+
+    #[test]
+    fn quad_mixes_the_back_pair_into_its_own_side() {
+        let mut out = vec![];
+        // Only back left, then only back right.
+        to_stereo(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], 4, &mut out);
+        assert!(out[0] > 0.3 && out[1] == 0.0, "{out:?}");
+        assert!(out[2] == 0.0 && out[3] == out[0], "{out:?}");
+        out.clear();
+        to_stereo(&[1.0; 4], 4, &mut out);
+        assert!(out.iter().all(|&s| (s - 1.0).abs() < 1e-6), "{out:?}");
+    }
+
+    #[test]
+    fn samples_that_arent_numbers_are_silent() {
+        const BAD: [f32; 3] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        for bad in BAD {
+            for channels in [1, 2, 4, 6, 8] {
+                let mut input = vec![0.5; channels * 2];
+                input[0] = bad;
+                let mut out = vec![];
+                to_stereo(&input, channels, &mut out);
+                assert_eq!(out.len(), 4);
+                assert!(out.iter().all(|s| s.is_finite()), "{channels} channels: {out:?}");
+            }
+            let mut mix = [0.25; 2];
+            add_scaled(&mut mix, &[bad, 0.5], 1.0);
+            assert_eq!(mix, [0.25, 0.75]);
+            assert_eq!(peak(&[0.5, bad, -0.75]), 0.75);
+            assert_eq!(peak(&[bad]), 0.0);
+        }
+        // Finite, but at 200% volume no longer.
+        assert!((peak(&[f32::MAX]) * 2.0).is_finite());
     }
 
     #[test]

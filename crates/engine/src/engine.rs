@@ -1,6 +1,6 @@
 use std::io::{BufRead, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -125,11 +125,12 @@ impl Extra {
     }
 }
 
-/// One clip of a save: which monitor, the file it goes in, and where it ends.
+/// One clip of a save: which monitor, and where it ends.
 struct Target {
     label: String,
     sink: Arc<Sink>,
-    path: PathBuf,
+    /// What the file name says the monitor is. None for the main one.
+    tag: Option<String>,
     end: i64,
 }
 
@@ -170,6 +171,9 @@ struct Engine {
     rate_fps: f32,
     rate_kbps: u32,
     quality: Meter,
+    /// Recordings stopped by a failure the host has been told of, with that failure: the file
+    /// finishes later and usually says the same.
+    reported: Vec<(PathBuf, String)>,
 }
 
 impl Engine {
@@ -489,8 +493,8 @@ impl Engine {
             .zip(ends)
             .map(|((id, tag, sink), end)| Target {
                 label: self.label(&id),
-                path: naming::output_path(&folder, &game, ClipKind::Replay, when, tag.as_deref()),
                 sink,
+                tag,
                 end,
             })
             .collect();
@@ -504,7 +508,10 @@ impl Engine {
             let mut answered = false;
             let mut failures = Vec::new();
             for t in &targets {
-                match save_one(t, seconds) {
+                // Looks at the disk, which can take seconds to wake up. On the engine's thread that
+                // would hold up the status, and the host would replace the engine as hung.
+                let path = naming::output_path(&folder, &game, ClipKind::Replay, when, t.tag.as_deref());
+                match save_one(t, &path, seconds) {
                     Ok((path, bytes)) => {
                         let _ = events.send(Event::Saved { kind: SavedKind::Clip, path, bytes, request, part: false, extra: answered });
                         answered = true;
@@ -533,23 +540,34 @@ impl Engine {
     /// The file is finished on a thread of its own and reported by `poll`: on a slow disk that
     /// takes longer than the host waits for a status before it calls the engine hung.
     fn stop_recording(&mut self) {
-        self.sink.end_recording();
+        let was_recording = self.sink.is_recording();
+        if !self.sink.end_recording() && was_recording {
+            // Still waiting for its first frame, so there's no file and nothing else to say so.
+            log!("recording stopped before capture started");
+            let message = "Nothing was recorded, because capture hadn't started yet".to_string();
+            let _ = self.events.send(Event::Error { message, clip: false, stopped: false, request: 0 });
+        }
         if std::mem::take(&mut self.deferred) {
             self.configure(self.requested.clone());
         }
         self.reconcile();
     }
 
-    /// `stopped`: the recording has ended, rather than going on in a file split off from this one.
-    fn report(&self, finished: Finished, stopped: bool) {
+    /// `part`: the recording goes on in a file split off from this one, rather than having ended.
+    fn report(&mut self, finished: Finished, part: bool) {
         log!("recording finished {} ({} bytes)", finished.path.display(), finished.bytes);
+        let reported = self.reported.iter().position(|(path, _)| *path == finished.path).map(|at| self.reported.remove(at).1);
         if let Some(message) = &finished.error {
             log!("recording error: {message}");
-            let _ = self.events.send(Event::Error { message: message.clone(), clip: false, stopped, request: 0 });
+            if reported.as_ref() != Some(message) {
+                // Never `stopped`: whoever ended the recording has already said so, and by now the
+                // host may have asked for another, which that would call off.
+                let _ = self.events.send(Event::Error { message: message.clone(), clip: false, stopped: false, request: 0 });
+            }
         }
         if finished.bytes > 0 {
             let path = finished.path.display().to_string();
-            let _ = self.events.send(Event::Saved { kind: SavedKind::Recording, path, bytes: finished.bytes, request: 0, part: !stopped, extra: false });
+            let _ = self.events.send(Event::Saved { kind: SavedKind::Recording, path, bytes: finished.bytes, request: 0, part, extra: false });
         }
     }
 
@@ -561,13 +579,18 @@ impl Engine {
 
     fn poll(&mut self) {
         for finished in self.sink.take_finished() {
-            self.report(finished, false);
-        }
-        for finished in self.sink.take_ended() {
             self.report(finished, true);
         }
+        for finished in self.sink.take_ended() {
+            self.report(finished, false);
+        }
+        // Before the failure is taken: stopping the recording leaves it without a path.
+        let path = self.sink.recording_stats().path;
         if let Some(message) = self.sink.take_failure() {
             log!("recording problem: {message}");
+            if let Some(path) = path {
+                self.reported.push((path, message.clone()));
+            }
             let _ = self.events.send(Event::Error { message, clip: false, stopped: true, request: 0 });
             self.stop_recording();
         }
@@ -655,14 +678,14 @@ impl Engine {
 }
 
 /// One monitor's clip of a save: the path and size written, or why not.
-fn save_one(t: &Target, seconds: u32) -> Result<(String, u64), String> {
+fn save_one(t: &Target, path: &Path, seconds: u32) -> Result<(String, u64), String> {
     match t.sink.clip_until(seconds, t.end) {
         None if t.sink.replay_seconds() > 0.0 => Err("Nothing new since the last clip".into()),
         None => Err("Nothing has been buffered yet".into()),
-        Some(clip) => match write_file(&t.path, &clip) {
+        Some(clip) => match write_file(path, &clip) {
             Ok(bytes) => {
-                log!("saved clip {} ({bytes} bytes)", t.path.display());
-                Ok((t.path.display().to_string(), bytes))
+                log!("saved clip {} ({bytes} bytes)", path.display());
+                Ok((path.display().to_string(), bytes))
             }
             Err(e) => {
                 log!("clip failed: {e}");
@@ -689,15 +712,18 @@ fn total_ram_bytes() -> Option<u64> {
     Some(kb * 1024)
 }
 
-/// Writes under a temporary name, so a half-written clip never appears as a playable file.
-fn write_file(path: &std::path::Path, clip: &tape_core::sink::Clip) -> Result<u64, String> {
+/// Writes under a temporary name, so a half-written clip never appears as a playable file. It's on
+/// the disk before it gets its real name, or a power cut could leave that name on an empty file.
+fn write_file(path: &Path, clip: &tape_core::sink::Clip) -> Result<u64, String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let part = path.with_extension("part");
     let write = || -> std::io::Result<u64> {
         let file = std::fs::File::create(&part)?;
-        let bytes = write_clip(std::io::BufWriter::with_capacity(1 << 20, file), &clip.tracks, &clip.packets)?;
+        let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
+        let bytes = write_clip(&mut writer, &clip.tracks, &clip.packets)?;
+        writer.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         std::fs::rename(&part, path)?;
         Ok(bytes)
     };
@@ -712,12 +738,16 @@ fn write_file(path: &std::path::Path, clip: &tape_core::sink::Clip) -> Result<u6
 pub fn run(backend: Arc<dyn Backend>, input: impl BufRead + Send + 'static, mut output: impl Write + Send + 'static) -> i32 {
     let (events, events_rx) = channel::<Event>();
     let writer = thread::spawn(move || {
+        let mut open = true;
         for event in events_rx {
+            // With the host gone there's no one to tell, but the events are still taken until the
+            // last sender is dropped: the exit waits for this thread, and so for clips being saved.
+            if !open {
+                continue;
+            }
             let Ok(mut line) = serde_json::to_vec(&event) else { continue };
             line.push(b'\n');
-            if output.write_all(&line).and_then(|_| output.flush()).is_err() {
-                break;
-            }
+            open = output.write_all(&line).and_then(|_| output.flush()).is_ok();
         }
     });
     let (commands, commands_rx) = channel::<Command>();
@@ -782,6 +812,7 @@ pub fn run(backend: Arc<dyn Backend>, input: impl BufRead + Send + 'static, mut 
         rate_fps: 0.0,
         rate_kbps: 0,
         quality: Meter::new(Instant::now(), QualityCounts::default()),
+        reported: Vec::new(),
     };
 
     let mut next_status = Instant::now();
@@ -812,7 +843,20 @@ pub fn run(backend: Arc<dyn Backend>, input: impl BufRead + Send + 'static, mut 
                     probe.ram_bytes = ram;
                     probe.replay_limit_bytes = replay_limit(ram);
                 }
+                // A monitor that was asleep at the last configure is listed by now. None at all
+                // means they're all asleep. Don't swap out the main id while the main pipeline is
+                // still capturing the old output, or reconcile_extras() would drop the new primary.
+                let monitors = probe.monitors.clone();
                 let _ = events.send(Event::Probe { probe: Box::new(probe) });
+                if !monitors.is_empty() {
+                    let main = engine.main_id();
+                    let before = std::mem::replace(&mut engine.monitors, monitors);
+                    if !main.is_empty() && engine.video.is_some() && engine.main_id() != main {
+                        engine.monitors = before;
+                    } else {
+                        engine.reconcile_extras();
+                    }
+                }
             }
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
@@ -832,14 +876,14 @@ pub fn run(backend: Arc<dyn Backend>, input: impl BufRead + Send + 'static, mut 
 
     log!("engine stopping");
     if let Some(finished) = engine.sink.stop_recording() {
-        engine.report(finished, true);
+        engine.report(finished, false);
     }
     // What stop_recording waited for: split parts and recordings stopped just before.
     for finished in engine.sink.take_finished() {
-        engine.report(finished, false);
+        engine.report(finished, true);
     }
     for finished in engine.sink.take_ended() {
-        engine.report(finished, true);
+        engine.report(finished, false);
     }
     // Pipeline threads aren't joined here: if one is what's stuck, joining would hang the exit.
     engine.stats.running.store(false, Ordering::Relaxed);

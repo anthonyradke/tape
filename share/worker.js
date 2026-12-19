@@ -30,7 +30,9 @@ export default {
       if (ext) return await file(request, env, ext === "mp4" ? video(id) : thumb(id), id);
       return await watch(request, env, url, id);
     } catch (err) {
-      return json({ error: String(err?.message || err) }, 500);
+      console.error(err);
+      // Only whoever has the key is told what went wrong.
+      return json({ error: parts[0] === "api" ? String(err?.message || err) : "Something went wrong. Try again in a moment." }, 500);
     }
   },
 };
@@ -54,7 +56,35 @@ function newId() {
   return [...bytes].map((b) => abc[b % abc.length]).join("");
 }
 
-const expired = (object) => Number(object?.customMetadata?.expires || 0) < Date.now();
+// Without a date that makes sense, it has.
+const expired = (object) => !(Number(object?.customMetadata?.expires) > Date.now());
+
+// The settings uploads depend on that aren't a positive number. A missing one would make every
+// comparison with the cap false and let anything in.
+const misconfigured = (env) =>
+  ["FREE_BYTES", "CAP_PERCENT", "LINK_DAYS"].filter((name) => {
+    const n = Number(env[name]);
+    return !(Number.isFinite(n) && n > 0);
+  });
+
+// A request's JSON, or null if it isn't an object or an array.
+async function readJson(request) {
+  try {
+    const value = await request.json();
+    return value && typeof value === "object" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+// Drops the parts an unfinished upload has stored, which take up space the bucket doesn't list.
+// One that's finished or gone already has none.
+async function abort(env, id, uploadId) {
+  if (!uploadId) return;
+  try {
+    await env.BUCKET.resumeMultipartUpload(video(id), uploadId).abort();
+  } catch {}
+}
 
 async function remove(env, id) {
   await env.BUCKET.delete([video(id), thumb(id), pending(id)]);
@@ -88,8 +118,10 @@ async function usage(env, origin) {
     const page = await env.BUCKET.list({ prefix: "u/", cursor, include: ["customMetadata"] });
     for (const o of page.objects) {
       const m = o.customMetadata || {};
-      if (Number(m.started || 0) < Date.now() - DAY) await env.BUCKET.delete(o.key);
-      else reserved += Number(m.bytes || 0);
+      if (Number(m.started || 0) < Date.now() - DAY) {
+        await abort(env, o.key.slice(2), m.upload);
+        await env.BUCKET.delete(o.key);
+      } else reserved += Number(m.bytes || 0);
     }
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
@@ -106,7 +138,10 @@ async function api(request, env, url, parts) {
 
   // Start an upload: checks there's room, then hands back where to send the parts.
   if (!id && method === "POST") {
-    const info = await request.json();
+    const wrong = misconfigured(env);
+    if (wrong.length) return json({ error: `The share server's ${wrong.join(", ")} must be set to a number above 0.` }, 500);
+    const info = await readJson(request);
+    if (!info) return json({ error: "The request isn't valid JSON." }, 400);
     const bytes = Number(info.bytes);
     if (!(bytes > 0) || bytes > MAX_CLIP) return json({ error: "Clips over 2 GB can't be shared." }, 413);
     const now = await usage(env, url.origin);
@@ -151,8 +186,15 @@ async function api(request, env, url, parts) {
       if (done && !expired(done)) return json({ url: `${url.origin}/${id}`, bytes: done.size, expires: Number(done.customMetadata.expires) });
       return json({ error: "No such upload." }, 404);
     }
-    const { parts: done } = await request.json();
-    await env.BUCKET.resumeMultipartUpload(video(id), uploadId).complete(done.map((p) => ({ partNumber: p.part, etag: p.etag })));
+    const done = (await readJson(request))?.parts;
+    if (!Array.isArray(done) || !done.every((p) => p && typeof p === "object")) return json({ error: "The list of parts isn't valid JSON." }, 400);
+    try {
+      await env.BUCKET.resumeMultipartUpload(video(id), uploadId).complete(done.map((p) => ({ partNumber: p.part, etag: p.etag })));
+    } catch (err) {
+      // An earlier try may have got this far and been cut off before clearing the marker. Then the
+      // file is there, and the rest below finishes what it left.
+      if (!(await env.BUCKET.head(video(id)))) throw err;
+    }
     const object = await env.BUCKET.head(video(id)); // complete() doesn't return the metadata
     // Parts can't be measured before completing, so a file larger than it said is removed after.
     if (!object || object.size > declared) {
@@ -163,15 +205,16 @@ async function api(request, env, url, parts) {
     return json({ url: `${url.origin}/${id}`, bytes: object.size, expires: Number(object.customMetadata.expires) });
   }
   if (sub === "thumb" && method === "PUT") {
+    const length = Number(request.headers.get("content-length"));
+    if (!(length > 0 && length <= MAX_THUMB)) return json({ error: "Thumbnails need a length of at most 2 MiB." }, 413);
     const body = await request.arrayBuffer();
-    if (body.byteLength > MAX_THUMB) return json({ error: "Thumbnail too large." }, 413);
     const head = await env.BUCKET.head(video(id));
     if (!head) return json({ error: "Not found." }, 404);
     await env.BUCKET.put(thumb(id), body, { httpMetadata: { contentType: "image/jpeg" }, customMetadata: { expires: head.customMetadata.expires } });
     return json({ ok: true });
   }
   if (!sub && method === "DELETE") {
-    if (uploadId) await env.BUCKET.resumeMultipartUpload(video(id), uploadId).abort().catch(() => {});
+    await abort(env, id, uploadId || (await env.BUCKET.head(pending(id)))?.customMetadata?.upload);
     await remove(env, id);
     return json({ ok: true });
   }

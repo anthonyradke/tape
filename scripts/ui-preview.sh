@@ -6,8 +6,17 @@
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
+server=
+# The copy goes when this stops, however it's stopped. sh only runs an EXIT trap on a signal that
+# is turned into an exit.
+trap 'rm -rf "$dir"; [ -z "$server" ] || kill "$server" 2>/dev/null' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 cp -r "$here/../app/ui/." "$dir/"
 cp "$here/ui-mock.js" "$dir/mock.js"
 sed -i 's#<script src="shared.js"></script>#<script src="mock.js"></script><script src="shared.js"></script>#' "$dir/index.html" "$dir/overlay.html"
 [ -z "${SAMPLE:-}" ] || cp "$SAMPLE" "$dir/sample.mp4"
-cd "$dir" && exec python3 -m http.server 8766 --bind 127.0.0.1
+# In the background with a wait, which a signal interrupts.
+python3 -m http.server 8766 --bind 127.0.0.1 --directory "$dir" &
+server=$!
+wait "$server"

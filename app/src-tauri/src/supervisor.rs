@@ -4,6 +4,7 @@
 //! nothing was being saved.
 
 use std::io::{BufRead, BufReader};
+use std::path::Path;
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
@@ -13,6 +14,7 @@ use tape_core::ipc::{Command, Event, SavedKind, Status};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::cue::{self, Cue};
+use crate::library::same_path;
 use crate::state::{self, Light, Shared};
 use crate::tray;
 
@@ -32,6 +34,10 @@ const CRASH_WINDOW: Duration = Duration::from_secs(120);
 
 /// Below this a recording holds only its header: the first fragment is megabytes.
 const EMPTY_RECORDING_BYTES: u64 = 16 * 1024;
+/// How long an engine that's shutting down gets to finish its file.
+const FINISH_LIMIT: Duration = Duration::from_secs(4);
+/// What an engine that closed its output gets to exit by itself before it's ended.
+const EXIT_LIMIT: Duration = Duration::from_secs(2);
 /// Long enough for the supervisor to notice, plus the wait in `finish`.
 const ENGINE_STOP_LIMIT: Duration = Duration::from_secs(6);
 
@@ -47,6 +53,13 @@ pub fn save_clip(app: &AppHandle, seconds: Option<u32>, request: u64, monitors: 
         save_answered();
         clip_failed(app, "The engine is restarting, so the clip wasn't saved. Try again in a moment.".into(), request);
     }
+    // An update waits for the save.
+    tray::refresh(app);
+}
+
+/// A clip save is out with the engine.
+pub fn saving() -> bool {
+    SAVES_OUT.load(Ordering::Relaxed) > 0
 }
 
 fn save_answered() {
@@ -183,6 +196,9 @@ fn run(app: AppHandle) {
             return;
         }
         let started = Instant::now();
+        // For what this process has to say about the engine. Opened again for each one, since the
+        // last may have started a new file.
+        tape_engine::log::init(&shared.log_path);
         match spawn_engine(&shared) {
             Ok(child) => {
                 shared.engine_pid.store(child.id(), Ordering::Relaxed);
@@ -196,6 +212,7 @@ fn run(app: AppHandle) {
                 if SAVES_OUT.swap(0, Ordering::Relaxed) > 0 {
                     crate::share::saves_lost();
                     clip_failed(&app, "The engine stopped before the clip was saved.".into(), 0);
+                    tray::refresh(&app);
                 }
                 let mut health = shared.health.lock().unwrap();
                 health.engine_restarts += 1;
@@ -217,29 +234,66 @@ fn run(app: AppHandle) {
     }
 }
 
+/// Passes on each event in the engine's output until it ends or `each` returns false. A line that
+/// isn't one is skipped, text or not: a driver's DLL can print to the same output.
+fn read_events(mut output: impl BufRead, mut each: impl FnMut(Event) -> bool) {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if !output.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(&line) else {
+            tape_engine::log::line("skipped a line in the engine's output that isn't text");
+            continue;
+        };
+        if let Ok(event) = serde_json::from_str::<Event>(text) {
+            if !each(event) {
+                return;
+            }
+        }
+    }
+}
+
+/// Waits up to `limit` for the engine to exit by itself, calling `waiting` in between, then ends it.
+/// It's gone either way when this returns. Its exit code, unless it had to be ended.
+fn reap(child: &mut Child, limit: Duration, mut waiting: impl FnMut()) -> Option<i32> {
+    let until = Instant::now() + limit;
+    loop {
+        waiting();
+        if let Ok(Some(status)) = child.try_wait() {
+            return status.code();
+        }
+        if Instant::now() >= until {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
 /// Runs one engine until it dies or stops responding, and says why.
 fn watch(app: &AppHandle, mut child: Child, alarm: &mut Alarm) -> String {
     let shared = app.state::<Shared>();
     let stdout = child.stdout.take().unwrap();
-    *shared.engine_stdin.lock().unwrap() = child.stdin.take();
 
     let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Ok(event) = serde_json::from_str::<Event>(&line) {
-                if tx.send(event).is_err() {
-                    break;
-                }
-            }
-        }
-    });
+    std::thread::spawn(move || read_events(BufReader::new(stdout), |event| tx.send(event).is_ok()));
 
-    // Bring the new engine up to where the last one was.
-    let configure = state::for_engine(&shared.settings.lock().unwrap());
-    state::send(app, &configure);
-    state::send(app, &Command::Probe);
-    if shared.recording_wanted.load(Ordering::Relaxed) {
-        state::send(app, &Command::StartRecording);
+    // Bring the new engine up to where the last one was. The lock is held from before the settings
+    // are read: a change made meanwhile is sent after these, and nothing reaches the engine before
+    // its settings do.
+    {
+        let mut stdin = shared.engine_stdin.lock().unwrap();
+        *stdin = child.stdin.take();
+        let configure = state::for_engine(&shared.settings.lock().unwrap());
+        state::write_command(&mut stdin, &configure);
+        state::write_command(&mut stdin, &Command::Probe);
+        if shared.recording_wanted.load(Ordering::Relaxed) {
+            state::write_command(&mut stdin, &Command::StartRecording);
+        }
     }
 
     let mut last_event = Instant::now();
@@ -253,12 +307,15 @@ fn watch(app: &AppHandle, mut child: Child, alarm: &mut Alarm) -> String {
         last_loop = Instant::now();
         match event {
             Ok(event) => {
-                last_event = Instant::now();
                 handle(app, event, alarm);
+                // After, not before: time spent in there isn't the engine's silence.
+                last_event = Instant::now();
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                let code = child.wait().ok().and_then(|s| s.code());
+                // Its output closed, which it normally does by exiting. One that hasn't would never
+                // be heard from again.
+                let code = reap(&mut child, EXIT_LIMIT, || {});
                 remove_empty_recording(&shared);
                 set_trouble(app, "The engine stopped, restarting it");
                 return match code {
@@ -268,7 +325,7 @@ fn watch(app: &AppHandle, mut child: Child, alarm: &mut Alarm) -> String {
             }
         }
         if shared.quitting.load(Ordering::Relaxed) {
-            finish(&mut child);
+            finish(&shared, &mut child);
             return String::new();
         }
         if last_event.elapsed() >= SILENCE_LIMIT {
@@ -307,15 +364,16 @@ fn set_trouble(app: &AppHandle, problem: &str) {
 }
 
 /// Lets a shutting-down engine finish its file. The supervisor is its only owner by now.
-fn finish(child: &mut Child) {
-    let until = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < until {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
+/// Closing its input tells it to stop even if the Shutdown command never got there. It's really gone
+/// after this, so its exe can be replaced.
+fn finish(shared: &Shared, child: &mut Child) {
+    reap(child, FINISH_LIMIT, || {
+        // Not waited for: a command stuck on its way to a hung engine holds this until the engine
+        // is ended.
+        if let Ok(mut stdin) = shared.engine_stdin.try_lock() {
+            *stdin = None;
         }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let _ = child.kill();
+    });
 }
 
 fn handle(app: &AppHandle, event: Event, alarm: &mut Alarm) {
@@ -359,9 +417,13 @@ fn handle(app: &AppHandle, event: Event, alarm: &mut Alarm) {
                 }
                 (before != (health.light, health.problem.clone())).then(|| health.clone())
             };
-            *shared.status.lock().unwrap() = *status.clone();
-            if health.is_some() {
+            let before = std::mem::replace(&mut *shared.status.lock().unwrap(), *status.clone());
+            // Whether a recording is being written or finished decides if an update can go ahead.
+            let busy = |s: &Status| s.recording || !s.finishing.is_empty();
+            if health.is_some() || busy(&before) != busy(&status) {
                 tray::refresh(app);
+            }
+            if health.is_some() {
                 let _ = app.emit("changed", ());
             }
             let _ = app.emit("status", &*status);
@@ -380,10 +442,11 @@ fn handle(app: &AppHandle, event: Event, alarm: &mut Alarm) {
             // second away. Until then the file would count as still being written.
             {
                 let mut status = shared.status.lock().unwrap();
-                if status.recording_path.as_ref() == Some(&path) {
+                let saved = |p: &String| same_path(Path::new(p), Path::new(&path));
+                if status.recording_path.as_ref().is_some_and(saved) {
                     status.recording_path = None;
                 }
-                status.finishing.retain(|p| *p != path);
+                status.finishing.retain(|p| !saved(p));
             }
             let _ = app.emit("saved", &path);
             let _ = app.emit("changed", ());
@@ -391,6 +454,7 @@ fn handle(app: &AppHandle, event: Event, alarm: &mut Alarm) {
                 save_answered();
                 crate::share::clip_saved(app, request, path);
             }
+            tray::refresh(app);
         }
         Event::Marked { seconds } => {
             if sounds {
@@ -402,6 +466,7 @@ fn handle(app: &AppHandle, event: Event, alarm: &mut Alarm) {
             crate::share::save_failed(request);
             if clip {
                 save_answered();
+                tray::refresh(app);
                 if sounds {
                     cue::play(Cue::Failed);
                 }
@@ -438,5 +503,46 @@ pub fn shutdown(app: &AppHandle) {
     };
     while Instant::now() < until && writing() {
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_that_is_not_an_event_does_not_end_the_reading() {
+        let mut output = b"driver says hi\n\xff\xfe\x00\n".to_vec();
+        output.extend_from_slice(b"{\"evt\":\"marked\",\"seconds\":1.5}\r\n\n{\"evt\":\"marked\",\"seconds\":null}");
+        let mut seen = Vec::new();
+        read_events(&output[..], |event| {
+            if let Event::Marked { seconds } = event {
+                seen.push(seconds);
+            }
+            true
+        });
+        assert_eq!(seen, [Some(1.5), None]);
+    }
+
+    #[test]
+    fn reading_ends_when_nobody_wants_more() {
+        let line = "{\"evt\":\"marked\",\"seconds\":null}\n";
+        let mut seen = 0;
+        read_events(line.repeat(3).as_bytes(), |_| {
+            seen += 1;
+            false
+        });
+        assert_eq!(seen, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_will_not_exit_is_ended() {
+        let mut child = Process::new("sleep").arg("60").spawn().unwrap();
+        let began = Instant::now();
+        assert_eq!(reap(&mut child, Duration::from_millis(100), || {}), None);
+        assert!(began.elapsed() < Duration::from_secs(10));
+        let mut child = Process::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
+        assert_eq!(reap(&mut child, Duration::from_secs(10), || {}), Some(3));
     }
 }

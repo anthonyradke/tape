@@ -3,8 +3,10 @@
 //! Every path comes from the webview, so each is checked to be a video in the clips folder first.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use tape_core::mp4::repair;
 use tape_core::mp4::trim::{self, Info};
@@ -12,36 +14,47 @@ use tape_core::naming;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::commands::{all_clips, clip_file, clip_key, thumbnails};
-use crate::state::Shared;
+use crate::state::{JsonFile, Shared};
 
-const THUMBNAIL_GRACE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const THUMBNAIL_GRACE: Duration = Duration::from_secs(10 * 60);
+/// A temporary file nothing has written to for this long was left by a crash.
+const LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Starred clips, by path. Kept in a file of their own beside the settings.
-pub struct Stars {
-    path: PathBuf,
-    set: Mutex<BTreeSet<String>>,
-}
+pub struct Stars(Mutex<JsonFile<BTreeSet<String>>>);
 
 impl Stars {
     pub fn load(app: &AppHandle) -> Stars {
-        let path = app.state::<Shared>().settings_path.with_file_name("stars.json");
-        let set = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Stars { path, set: Mutex::new(set) }
+        Stars(Mutex::new(JsonFile::load(app.state::<Shared>().settings_path.with_file_name("stars.json"))))
     }
 
     pub fn has(&self, path: &str) -> bool {
-        self.set.lock().unwrap().contains(path)
+        self.0.lock().unwrap().value.contains(path)
     }
 
     fn change(&self, f: impl FnOnce(&mut BTreeSet<String>)) {
-        let mut set = self.set.lock().unwrap();
-        f(&mut set);
-        let Ok(text) = serde_json::to_string_pretty(&*set) else { return };
-        let temporary = self.path.with_extension("tmp");
-        if std::fs::write(&temporary, text).is_ok() {
-            let _ = std::fs::rename(&temporary, &self.path);
-        }
+        let mut stars = self.0.lock().unwrap();
+        f(&mut stars.value);
+        stars.save();
     }
+}
+
+/// Whether two paths name the same file. Windows ignores case and takes either slash, and the same
+/// folder can come in two spellings: the engine's has the game's name, the gallery's the one the
+/// folder was made with. Matching a little more than Windows would is fine, since this is for
+/// leaving files alone.
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    a.components().map(|c| folded(c.as_os_str())).eq(b.components().map(|c| folded(c.as_os_str())))
+}
+
+#[cfg(windows)]
+fn folded(part: &OsStr) -> String {
+    part.to_string_lossy().chars().flat_map(char::to_uppercase).collect()
+}
+
+#[cfg(not(windows))]
+fn folded(part: &OsStr) -> &OsStr {
+    part
 }
 
 /// A finished video in the clips folder, not the recording still being written.
@@ -52,10 +65,11 @@ fn check(app: &AppHandle, path: &str) -> Result<PathBuf, String> {
         (status.recording_path.clone(), status.finishing.clone())
     };
     let file = clip_file(app, path).ok_or("That file isn't in the clips folder any more.")?;
-    if writing.as_deref() == Some(path) {
+    let busy = |p: &String| same_path(Path::new(p), &file);
+    if writing.as_ref().is_some_and(busy) {
         return Err("That recording is still going.".into());
     }
-    if finishing.iter().any(|p| p == path) {
+    if finishing.iter().any(busy) {
         return Err("That recording is still being saved. Try again in a moment.".into());
     }
     Ok(file)
@@ -102,7 +116,7 @@ struct Reserved(PathBuf);
 impl Reserved {
     fn new(source: &Path) -> Reserved {
         let mut busy = TRIMMING.lock().unwrap();
-        let to = naming::trimmed_path_where(source, |p| !p.exists() && !busy.iter().any(|b| b == p));
+        let to = naming::trimmed_path_where(source, |p| !p.exists() && !busy.iter().any(|b| same_path(b, p)));
         busy.push(to.clone());
         Reserved(to)
     }
@@ -192,14 +206,47 @@ pub fn rename_clip(app: AppHandle, path: String, name: String) -> Result<String,
     Ok(new)
 }
 
-/// Thumbnails nobody's file has any more (deleted outside tape, or keyed the way older versions
+/// The temporary names clips are written and trimmed under (`x.DVR.part`, `x.trim.tmp`). Not every
+/// `.part`: in a clips folder that's also used for something else that can be a browser's download.
+fn is_unfinished_write(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.ends_with(".dvr.part") || name.ends_with(".trim.tmp")
+}
+
+/// What a share writes in its cache folder: the smaller copy, and the step that moves its index.
+fn is_share_copy(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.ends_with(".mp4") || name.ends_with(".faststart.tmp")
+}
+
+/// Deletes the files directly in `dir` whose name is `ours` and which nothing has written to for `age`.
+fn remove_leftovers(dir: &Path, ours: fn(&str) -> bool, age: Duration) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        let old = meta.modified().is_ok_and(|t| t.elapsed().is_ok_and(|e| e >= age));
+        if meta.is_file() && old && ours(&entry.file_name().to_string_lossy()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Files a crash left half-written, thumbnails nobody's file has any more (deleted outside tape, or keyed the way older versions
 /// did) and stars on files that are gone. Cheap, so it runs at every start. Skipped while the clips
 /// folder can't be reached (a drive that isn't plugged in), where everything would look gone.
 pub fn prune(app: &AppHandle) {
+    if let Ok(copies) = crate::share::copies_folder(app) {
+        remove_leftovers(&copies, is_share_copy, LEFTOVER_AGE);
+    }
     let shared = app.state::<Shared>();
     let folder = shared.folder();
     if !folder.is_dir() {
         return;
+    }
+    remove_leftovers(&folder, is_unfinished_write, LEFTOVER_AGE);
+    for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+        if entry.path().is_dir() {
+            remove_leftovers(&entry.path(), is_unfinished_write, LEFTOVER_AGE);
+        }
     }
     let keys: BTreeSet<String> = all_clips(app).into_iter().map(|c| c.key).collect();
     // Not one the gallery may be writing for a clip saved since the list above was made.
@@ -216,7 +263,8 @@ pub fn prune(app: &AppHandle) {
         let path = Path::new(star);
         !path.exists() && (path.starts_with(&folder) || path.parent().is_some_and(Path::is_dir))
     };
-    if stars.set.lock().unwrap().iter().any(gone) {
+    let any_gone = stars.0.lock().unwrap().value.iter().any(gone);
+    if any_gone {
         stars.change(|s| s.retain(|star| !gone(star)));
     }
 }
@@ -263,4 +311,48 @@ fn recycle(path: &Path) -> Result<(), String> {
 #[cfg(not(windows))]
 fn recycle(path: &Path) -> Result<(), String> {
     std::fs::remove_file(path).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    #[test]
+    fn the_same_file_in_another_spelling() {
+        let path = Path::new("Tape/Counter-Strike 2/a.mp4");
+        assert!(same_path(path, Path::new("Tape/Counter-Strike 2/a.mp4")));
+        assert!(!same_path(path, Path::new("Tape/Counter-Strike 2/b.mp4")));
+        assert!(!same_path(path, Path::new("Tape/Counter-Strike 2")));
+        assert_eq!(same_path(path, Path::new("Tape/Counter-strike 2/A.MP4")), cfg!(windows));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn slashes_and_letters_outside_ascii_do_not_make_another_file() {
+        assert!(same_path(Path::new(r"C:\Vidéos\Tape\ΑΣ\a.mp4"), Path::new("c:/VIDÉOS/tape/ας/a.mp4")));
+        assert!(!same_path(Path::new(r"C:\Tape\a.mp4"), Path::new(r"D:\Tape\a.mp4")));
+    }
+
+    #[test]
+    fn only_old_files_of_tapes_own_are_cleared_away() {
+        let dir = std::env::temp_dir().join(format!("tape-leftovers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("folder.trim.tmp")).unwrap();
+        let file = |name: &str, age: Duration| {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.set_modified(SystemTime::now() - age).unwrap();
+        };
+        let old = LEFTOVER_AGE * 2;
+        file("CS2 2026.11.01 - 20.00.00.00.DVR.part", old);
+        file("CS2 trim.DVR.trim.tmp", old);
+        file("new.DVR.part", Duration::ZERO);
+        file("download.mkv.part", old);
+        file("CS2.DVR.mp4", old);
+        remove_leftovers(&dir, is_unfinished_write, LEFTOVER_AGE);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["CS2.DVR.mp4", "download.mkv.part", "folder.trim.tmp", "new.DVR.part"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

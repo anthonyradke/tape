@@ -26,6 +26,9 @@ const EPSILON: f64 = 0.001;
 const CHUNK_SECONDS: f64 = 0.5;
 /// A trim shorter than this is almost certainly a slip.
 pub const MIN_SECONDS: f64 = 0.5;
+/// Most samples read from one track, each of which takes some 40 bytes of RAM. Days of video and of
+/// AAC; uncompressed audio, where every sample is one of these, gets there in about 7 minutes.
+const MAX_SAMPLES: usize = 20_000_000;
 
 pub(super) fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_string())
@@ -102,11 +105,26 @@ pub(super) struct Track {
     pub empty: u64,
     /// Media time shown at the start of the (first non-empty) edit.
     pub media_time: i64,
+    /// Movie ticks that edit shows before the track ends. None when nothing cuts the media short.
+    pub shown: Option<u64>,
 }
 
 impl Track {
     fn seconds(&self, s: &Sample, movie_timescale: u32) -> f64 {
         self.empty as f64 / movie_timescale as f64 + (s.dts + s.cts as i64 - self.media_time) as f64 / self.timescale as f64
+    }
+
+    /// Seconds at which the edit list stops showing the track, infinity if it doesn't.
+    fn stop(&self, movie_timescale: u32) -> f64 {
+        self.shown.map_or(f64::INFINITY, |shown| self.empty.saturating_add(shown) as f64 / movie_timescale as f64)
+    }
+
+    /// `end`, where a sample stops showing, or where the edit list stops it if that's earlier.
+    /// Edits are measured in whole movie ticks, so one that ends within a tick of the sample was
+    /// only rounded and cuts nothing.
+    fn held(&self, end: f64, movie_timescale: u32) -> f64 {
+        let stop = self.stop(movie_timescale);
+        if end > stop + 1.0 / movie_timescale as f64 { stop } else { end }
     }
 }
 
@@ -128,6 +146,9 @@ fn read_sample_table(stbl: &[Child], file_len: u64) -> io::Result<(Vec<Sample>, 
     let (_, stsz) = full_body(find(stbl, b"stsz").ok_or_else(|| invalid("unsupported sample size table"))?)?;
     let fixed = be32(stsz, 0)?;
     let count = be32(stsz, 4)? as usize;
+    if count > MAX_SAMPLES {
+        return Err(invalid("too many samples in one track"));
+    }
     // A list of sizes is bounded by the box holding it; one size for all only by the file.
     if fixed != 0 && count as u64 > file_len / fixed as u64 {
         return Err(invalid("sample table larger than the file"));
@@ -163,9 +184,16 @@ fn read_sample_table(stbl: &[Child], file_len: u64) -> io::Result<(Vec<Sample>, 
     let (_, stsc) = full_body(need(b"stsc")?)?;
     let runs: Vec<(usize, usize)> =
         (0..be32(stsc, 0)? as usize).map(|i| Ok((be32(stsc, 4 + i * 12)? as usize, be32(stsc, 8 + i * 12)? as usize))).collect::<io::Result<_>>()?;
+    if runs.windows(2).any(|w| w[1].0 <= w[0].0) {
+        return Err(invalid("bad chunk table"));
+    }
+    let mut run = 0;
     let mut placed = Vec::with_capacity(sizes.len());
     'chunks: for (chunk, &base) in offsets.iter().enumerate() {
-        let per = runs.iter().rev().find(|r| r.0 <= chunk + 1).map(|r| r.1).ok_or_else(|| invalid("bad chunk table"))?;
+        while run + 1 < runs.len() && runs[run + 1].0 <= chunk + 1 {
+            run += 1;
+        }
+        let per = runs.get(run).filter(|r| r.0 <= chunk + 1).map(|r| r.1).ok_or_else(|| invalid("bad chunk table"))?;
         let mut at = base;
         for _ in 0..per {
             let Some(&size) = sizes.get(placed.len()) else { break 'chunks };
@@ -213,26 +241,31 @@ fn read_sample_table(stbl: &[Child], file_len: u64) -> io::Result<(Vec<Sample>, 
     Ok((samples, has_ctts, ctts_version, has_stss))
 }
 
-/// (silence before the media in movie ticks, media time where it starts)
-fn read_edits(trak: &[Child]) -> io::Result<(u64, i64)> {
-    let Some(edts) = find(trak, b"edts") else { return Ok((0, 0)) };
+/// (silence before the media in movie ticks, media time where it starts, movie ticks it's shown for
+/// if the edit list ends it there). Only the first stretch of media is followed: with more after it
+/// the end isn't known, and neither is it for a length of 0, which some muxers write for "all".
+fn read_edits(trak: &[Child]) -> io::Result<(u64, i64, Option<u64>)> {
+    let Some(edts) = find(trak, b"edts") else { return Ok((0, 0, None)) };
     let inner = children(edts.body)?;
-    let Some(elst) = find(&inner, b"elst") else { return Ok((0, 0)) };
+    let Some(elst) = find(&inner, b"elst") else { return Ok((0, 0, None)) };
     let (version, b) = full_body(elst)?;
-    let mut empty = 0;
+    let mut empty = 0u64;
+    let mut media: Option<(i64, u64)> = None;
     for i in 0..be32(b, 0)? as usize {
         let (duration, media_time) = if version == 1 {
             (be64(b, 4 + i * 20)?, be64(b, 12 + i * 20)? as i64)
         } else {
             (be32(b, 4 + i * 12)? as u64, be32(b, 8 + i * 12)? as i32 as i64)
         };
-        if media_time == -1 {
-            empty += duration;
-        } else {
-            return Ok((empty, media_time));
+        match media {
+            None if media_time == -1 => empty = empty.saturating_add(duration),
+            None => media = Some((media_time, duration)),
+            Some(_) if media_time == -1 => {}
+            Some((first, _)) => return Ok((empty, first, None)),
         }
     }
-    Ok((empty, 0))
+    let (media_time, duration) = media.unwrap_or((0, 0));
+    Ok((empty, media_time, (duration > 0).then_some(duration)))
 }
 
 fn read_track(trak: &Child, file_len: u64) -> io::Result<Track> {
@@ -251,11 +284,11 @@ fn read_track(trak: &Child, file_len: u64) -> io::Result<Track> {
     let stbl = children(find(&minf, b"stbl").ok_or_else(|| invalid("no stbl"))?.body)?;
     find(&stbl, b"stsd").ok_or_else(|| invalid("no stsd"))?;
     let (samples, has_ctts, ctts_version, has_stss) = read_sample_table(&stbl, file_len)?;
-    let (empty, media_time) = read_edits(&kids)?;
+    let (empty, media_time, shown) = read_edits(&kids)?;
     if timescale == 0 {
         return Err(invalid("track has no timescale"));
     }
-    Ok(Track { id, video, timescale, samples, has_ctts, ctts_version, has_stss, empty, media_time })
+    Ok(Track { id, video, timescale, samples, has_ctts, ctts_version, has_stss, empty, media_time, shown })
 }
 
 fn read_movie(file: &mut File) -> io::Result<Movie> {
@@ -324,8 +357,9 @@ pub fn info(path: &Path) -> io::Result<Info> {
     let movie = read_movie(&mut File::open(path)?)?;
     let video = main_video(&movie)?;
     let at = |s: &Sample| video.seconds(s, movie.timescale);
-    let duration = video.samples.iter().map(|s| at(s) + s.duration as f64 / video.timescale as f64).fold(0.0, f64::max);
-    let keyframes = video.samples.iter().filter(|s| s.key).map(at).map(|t| t.max(0.0)).collect();
+    let last = video.samples.iter().map(|s| at(s) + s.duration as f64 / video.timescale as f64).fold(0.0, f64::max);
+    let duration = video.held(last, movie.timescale);
+    let keyframes = video.samples.iter().filter(|s| s.key).map(at).map(|t| t.max(0.0)).filter(|&t| t <= duration).collect();
     // A chapter at the very start or end marks nothing a cut could use.
     let markers = chapters::from_moov(&movie.moov).into_iter().map(|c| c.0).filter(|&t| t > EPSILON && t < duration - EPSILON).collect();
     Ok(Info { duration, keyframes, markers })
@@ -340,7 +374,7 @@ pub(super) struct Cut<'a> {
     /// New edit list: silence first (movie ticks), then media from this media time.
     pub empty: u64,
     pub media_time: i64,
-    /// Movie ticks the trimmed file lasts; nothing shows after this.
+    /// Movie ticks this track lasts in the trimmed file; nothing in it shows after this.
     pub limit: u64,
     /// File offsets of this track's chunks in the new file, with the number of samples in each.
     pub chunks: Vec<(u64, u32)>,
@@ -389,7 +423,11 @@ pub fn trim(from: &Path, to: &Path, start: f64, end: f64) -> io::Result<(f64, f6
         .next_back()
         .or_else(|| video.samples.iter().position(|s| s.key))
         .ok_or_else(|| invalid("no keyframes"))?;
-    let begin = video.seconds(&video.samples[first], ts);
+    // That keyframe can be before the start of playback, with the edit list hiding the frames up to
+    // there. They stay hidden: the copy starts where the original does.
+    let begin = video.seconds(&video.samples[first], ts).max(0.0);
+    // Nor does what the edit list hides at the end come back.
+    let end = end.min(video.stop(ts));
     let last = video.samples.iter().rposition(|s| video.seconds(s, ts) < end - EPSILON).filter(|&l| l >= first);
     let Some(last) = last else { return Err(invalid("nothing between those times")) };
     // With B-frames, frames shown after `end` can be needed to decode ones before it. They're kept
@@ -399,6 +437,7 @@ pub fn trim(from: &Path, to: &Path, start: f64, end: f64) -> io::Result<(f64, f6
         .filter(|s| video.seconds(s, ts) < end - EPSILON)
         .map(|s| video.seconds(s, ts) + s.duration as f64 / video.timescale as f64)
         .fold(begin, f64::max);
+    let finish = video.held(finish, ts);
     if finish - begin < MIN_SECONDS {
         return Err(invalid("too short to save"));
     }
@@ -408,13 +447,15 @@ pub fn trim(from: &Path, to: &Path, start: f64, end: f64) -> io::Result<(f64, f6
         if movie.chapter_tracks.contains(&track.id) {
             continue;
         }
+        // Where this track ends in the copy, which its own edit list can put before the video does.
+        let stop = track.held(finish, ts);
         let range = if std::ptr::eq(track, video) {
             Some((first, last))
         } else {
             // From the sample playing at `begin` (or the first after it) to the last starting before the end.
             let from = track.samples.iter().rposition(|s| track.seconds(s, ts) <= begin + EPSILON).unwrap_or(0);
-            let to = track.samples.iter().rposition(|s| track.seconds(s, ts) < finish - EPSILON);
-            to.filter(|&to| to >= from).map(|to| (from, to))
+            let to = track.samples.iter().rposition(|s| track.seconds(s, ts) < stop - EPSILON);
+            to.filter(|&to| to >= from && stop > begin + EPSILON).map(|to| (from, to))
         };
         let Some((a, b)) = range else { continue };
         let first_sample = &track.samples[a];
@@ -425,7 +466,7 @@ pub fn trim(from: &Path, to: &Path, start: f64, end: f64) -> io::Result<(f64, f6
         } else {
             (0, first_sample.cts as i64 + (-shows * track.timescale as f64).round() as i64)
         };
-        let limit = ((finish - begin) * ts as f64).round() as u64;
+        let limit = ((stop - begin) * ts as f64).round() as u64;
         cuts.push(Cut { track, index, samples: &track.samples[a..=b], empty, media_time, limit, chunks: Vec::new() });
     }
 
@@ -499,11 +540,10 @@ pub fn trim(from: &Path, to: &Path, start: f64, end: f64) -> io::Result<(f64, f6
         }
         out.into_inner().map_err(|e| e.into_error())?.sync_all()
     })();
-    if let Err(e) = result {
+    if let Err(e) = result.and_then(|()| std::fs::rename(&temporary, to)) {
         let _ = std::fs::remove_file(&temporary);
         return Err(e);
     }
-    std::fs::rename(&temporary, to)?;
     Ok((begin, finish))
 }
 
@@ -770,6 +810,11 @@ mod tests {
     /// A one-track file with 10 one-byte samples in one chunk, and `tables` as its sample tables
     /// after stsd (stts, stsz and any others; stsc and stco come after them).
     fn crafted(name: &str, tables: impl FnOnce(&mut Vec<u8>)) -> std::path::PathBuf {
+        crafted_with(name, &[], tables)
+    }
+
+    /// `crafted` with an edit list of (movie ticks at 1000 a second, media time at 10 a second).
+    fn crafted_with(name: &str, edits: &[(u32, i32)], tables: impl FnOnce(&mut Vec<u8>)) -> std::path::PathBuf {
         let mut file = Vec::new();
         bx(&mut file, b"ftyp", |o| o.extend_from_slice(b"isom\0\0\0\0"));
         let data_at = file.len() as u32 + 8;
@@ -781,6 +826,14 @@ mod tests {
                 o.zeros(84);
             });
             bx(o, b"trak", |o| {
+                full(o, b"tkhd", 0, 3, |o| {
+                    o.zeros(8);
+                    o.u32(1);
+                    o.zeros(68);
+                });
+                if !edits.is_empty() {
+                    bx(o, b"edts", |o| elst(o, edits));
+                }
                 bx(o, b"mdia", |o| {
                     full(o, b"mdhd", 0, 0, |o| {
                         o.zeros(8);
@@ -816,6 +869,127 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, file).unwrap();
         path
+    }
+
+    fn elst(o: &mut Vec<u8>, edits: &[(u32, i32)]) {
+        full(o, b"elst", 0, 0, |o| {
+            o.u32(edits.len() as u32);
+            for &(duration, media_time) in edits {
+                o.u32(duration);
+                o.u32(media_time as u32);
+                o.u32(0x0001_0000);
+            }
+        });
+    }
+
+    /// Ten samples with only the first a keyframe.
+    fn one_keyframe(o: &mut Vec<u8>) {
+        stts(o, 10);
+        stsz(o, 1, 10);
+        full(o, b"stss", 0, 0, |o| {
+            o.u32(1);
+            o.u32(1);
+        });
+    }
+
+    #[test]
+    fn what_the_edit_list_hides_stays_hidden() {
+        // Plays 0.3-0.9 s of one second of video, so the only keyframe is before the start and the
+        // last frame after the end.
+        let path = crafted_with("hidden.mp4", &[(600, 3)], one_keyframe);
+        let before = info(&path).unwrap();
+        assert_eq!(before.keyframes, [0.0]);
+        assert!((before.duration - 0.6).abs() < 1e-9, "{}", before.duration);
+        let out = path.with_file_name("hidden-out.mp4");
+        let (begin, end) = trim(&path, &out, 0.0, 10.0).unwrap();
+        assert_eq!(begin, 0.0);
+        assert!((end - 0.6).abs() < 1e-9, "{end}");
+        let after = info(&out).unwrap();
+        assert_eq!(after.keyframes, [0.0]);
+        assert!((after.duration - 0.6).abs() < 1e-9, "{}", after.duration);
+        let movie = read_movie(&mut File::open(&out).unwrap()).unwrap();
+        // The keyframe and the hidden frames after it are still needed to decode the rest.
+        assert_eq!((movie.tracks[0].samples.len(), movie.tracks[0].media_time, movie.tracks[0].shown), (9, 3, Some(600)));
+        // Trimming the copy again changes nothing.
+        let again = path.with_file_name("hidden-again.mp4");
+        trim(&out, &again, 0.0, 10.0).unwrap();
+        assert_eq!(std::fs::read(&again).unwrap(), std::fs::read(&out).unwrap());
+    }
+
+    #[test]
+    fn an_edit_rounded_to_a_tick_cuts_nothing() {
+        let path = crafted_with("rounded.mp4", &[(999, 0)], one_keyframe);
+        assert!((info(&path).unwrap().duration - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn edit_lists_end_the_media_only_when_they_say_so() {
+        let edits = |list: &[(u32, i32)]| {
+            let mut trak = Vec::new();
+            bx(&mut trak, b"edts", |o| elst(o, list));
+            read_edits(&children(&trak).unwrap()).unwrap()
+        };
+        assert_eq!(edits(&[(500, -1), (2000, 7)]), (500, 7, Some(2000)));
+        assert_eq!(edits(&[(0, 7)]), (0, 7, None));
+        assert_eq!(edits(&[(500, -1)]), (500, 0, None));
+        // More media after the first stretch.
+        assert_eq!(edits(&[(2000, 7), (100, -1), (2000, 90)]), (0, 7, None));
+        assert_eq!(edits(&[(2000, 7), (100, -1)]), (0, 7, Some(2000)));
+    }
+
+    /// Where each of 10 one-byte samples is put by `stsc` runs of (first chunk, samples per chunk),
+    /// with four chunks 100 bytes apart.
+    fn placed(runs: &[(u32, u32)]) -> io::Result<Vec<u64>> {
+        let mut stbl = Vec::new();
+        stts(&mut stbl, 10);
+        stsz(&mut stbl, 1, 10);
+        full(&mut stbl, b"stsc", 0, 0, |o| {
+            o.u32(runs.len() as u32);
+            for &(first, per) in runs {
+                o.u32(first);
+                o.u32(per);
+                o.u32(1);
+            }
+        });
+        full(&mut stbl, b"stco", 0, 0, |o| {
+            o.u32(4);
+            (0..4).for_each(|n| o.u32(n * 100));
+        });
+        let (samples, ..) = read_sample_table(&children(&stbl)?, 1000)?;
+        Ok(samples.iter().map(|s| s.offset).collect())
+    }
+
+    #[test]
+    fn chunk_runs_place_every_sample() {
+        assert_eq!(placed(&[(1, 1), (3, 4)]).unwrap(), [0, 100, 200, 201, 202, 203, 300, 301, 302, 303]);
+        assert_eq!(placed(&[(1, 1), (2, 2), (3, 3), (4, 4)]).unwrap(), [0, 100, 101, 200, 201, 202, 300, 301, 302, 303]);
+        // A run past the last chunk is never reached.
+        assert_eq!(placed(&[(1, 3), (9, 1)]).unwrap().len(), 10);
+        for bad in [&[(2, 5)][..], &[(1, 4), (1, 4)], &[(1, 4), (3, 4), (2, 4)], &[]] {
+            assert!(placed(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn too_many_samples_are_refused_before_they_take_memory() {
+        let path = crafted("many.mp4", |o| {
+            stts(o, 10);
+            stsz(o, 1, MAX_SAMPLES as u32 + 1);
+        });
+        assert!(info(&path).unwrap_err().to_string().contains("too many samples"));
+    }
+
+    #[test]
+    fn a_copy_that_cant_be_put_in_place_is_cleaned_up() {
+        let path = crafted("in-place.mp4", |o| {
+            stts(o, 10);
+            stsz(o, 1, 10);
+        });
+        // A folder with something in it can't be replaced by a file.
+        let to = path.with_file_name("taken.mp4");
+        std::fs::create_dir_all(to.join("inside")).unwrap();
+        assert!(trim(&path, &to, 0.0, 1.0).is_err());
+        assert!(!to.with_extension("trim.tmp").exists());
     }
 
     fn stts(o: &mut Vec<u8>, count: u32) {

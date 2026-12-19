@@ -330,7 +330,7 @@ fn convert(input: &Path, output: &Path, mode: Mode, range: Option<(f64, f64)>, p
                 match base {
                     Some(start) => write(out, is_video, flags, (time - start).max(0), sample)?,
                     None => {
-                        *(if is_video { &mut first_video } else { &mut first_audio }) = Some(time);
+                        (if is_video { &mut first_video } else { &mut first_audio }).get_or_insert(time);
                         held.push((out, is_video, flags, time, sample));
                     }
                 }

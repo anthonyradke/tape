@@ -30,6 +30,8 @@ const TARGET_FRAME: Duration = Duration::from_micros(6900);
 const MAX_LOOPS: u32 = 1 << 16;
 /// Frames queued ahead of the one being waited for.
 const IN_FLIGHT: usize = 3;
+/// Longest a frame may take before the GPU counts as stuck. Windows resets one after two seconds.
+const WAIT_LIMIT: Duration = Duration::from_secs(5);
 
 const SHADER: &str = r#"
 cbuffer Work : register(b0) { uint loops; float seed; uint2 pad; };
@@ -65,6 +67,7 @@ fn bytes(blob: &ID3DBlob) -> &[u8] {
 }
 
 struct Load {
+    device: ID3D11Device,
     context: ID3D11DeviceContext,
     work: ID3D11Buffer,
     queries: Vec<ID3D11Query>,
@@ -140,14 +143,14 @@ impl Load {
             context.PSSetShader(pixel.as_ref(), None);
             context.PSSetConstantBuffers(0, Some(&[work.clone()]));
         }
-        Ok(Load { context, work: work.unwrap(), queries, frame: 0 })
+        Ok(Load { device, context, work: work.unwrap(), queries, frame: 0 })
     }
 
     /// Queues one frame, after waiting for the one `IN_FLIGHT` frames back.
-    fn frame(&mut self, loops: u32) {
+    fn frame(&mut self, loops: u32) -> Result<(), String> {
         let query = &self.queries[self.frame % IN_FLIGHT];
         if self.frame >= IN_FLIGHT {
-            wait(&self.context, query);
+            self.wait(query)?;
         }
         let work = Work { loops, seed: (self.frame % 1000) as f32 * 0.001, pad: [0; 2] };
         unsafe {
@@ -157,51 +160,71 @@ impl Load {
             self.context.Flush();
         }
         self.frame += 1;
+        Ok(())
     }
 
     /// Waits for every queued frame.
-    fn finish(&mut self) {
-        for query in &self.queries {
-            wait(&self.context, query);
+    fn finish(&self) -> Result<(), String> {
+        // Asking after a query no frame has ended yet is an error, so the first time there are none.
+        for query in self.queries.iter().take(self.frame) {
+            self.wait(query)?;
         }
+        Ok(())
     }
 
     /// Frames per second over `time`.
-    fn run(&mut self, loops: u32, time: Duration) -> f64 {
-        self.finish();
+    fn run(&mut self, loops: u32, time: Duration) -> Result<f64, String> {
+        self.finish()?;
         let start = (Instant::now(), self.frame);
         while start.0.elapsed() < time {
-            self.frame(loops);
+            self.frame(loops)?;
         }
-        self.finish();
-        (self.frame - start.1) as f64 / start.0.elapsed().as_secs_f64()
+        self.finish()?;
+        let fps = (self.frame - start.1) as f64 / start.0.elapsed().as_secs_f64();
+        // Draws on a device that's gone do nothing, and do it very fast.
+        self.check_device()?;
+        Ok(fps)
     }
 
     /// A load that takes about `TARGET_FRAME` a frame on this GPU, doubling from a small one and
     /// then scaled to fit.
-    fn size(&mut self) -> u32 {
+    fn size(&mut self) -> Result<u32, String> {
         let mut loops = 16;
         loop {
-            let fps = self.run(loops, Duration::from_millis(250));
+            let fps = self.run(loops, Duration::from_millis(250))?;
             let frame = 1.0 / fps.max(1e-3);
             if frame >= TARGET_FRAME.as_secs_f64() / 2.0 || loops >= MAX_LOOPS {
-                return ((loops as f64 * TARGET_FRAME.as_secs_f64() / frame) as u32).clamp(1, MAX_LOOPS);
+                return Ok(((loops as f64 * TARGET_FRAME.as_secs_f64() / frame) as u32).clamp(1, MAX_LOOPS));
             }
             loops *= 2;
         }
     }
-}
 
-fn wait(context: &ID3D11DeviceContext, query: &ID3D11Query) {
-    let limit = Instant::now() + Duration::from_secs(5);
-    loop {
-        let mut done = BOOL(0);
-        let got = unsafe { context.GetData(query, Some((&mut done as *mut BOOL).cast()), size_of::<BOOL>() as u32, 0) };
-        // S_FALSE (still running) is a success code too, and leaves `done` alone.
-        if got.is_err() || done.as_bool() || Instant::now() > limit {
-            return;
+    /// Waits for the frame `query` ended.
+    fn wait(&self, query: &ID3D11Query) -> Result<(), String> {
+        let limit = Instant::now() + WAIT_LIMIT;
+        loop {
+            let mut done = BOOL(0);
+            let got = unsafe { self.context.GetData(query, Some((&mut done as *mut BOOL).cast()), size_of::<BOOL>() as u32, 0) };
+            if let Err(e) = got {
+                self.check_device()?;
+                return Err(format!("couldn't tell when a frame was done: {e}"));
+            }
+            // S_FALSE (still running) is a success code too, and leaves `done` alone.
+            if done.as_bool() {
+                return Ok(());
+            }
+            if Instant::now() > limit {
+                self.check_device()?;
+                return Err(format!("the GPU didn't finish a frame in {} s", WAIT_LIMIT.as_secs()));
+            }
+            std::thread::yield_now();
         }
-        std::thread::yield_now();
+    }
+
+    /// An error once the GPU has been reset, which leaves everything on the device dead.
+    fn check_device(&self) -> Result<(), String> {
+        unsafe { self.device.GetDeviceRemovedReason() }.map_err(|removed| format!("the GPU was reset: {removed}"))
     }
 }
 
@@ -279,12 +302,12 @@ pub fn run(seconds: f64, loops: Option<u32>, engine_pid: Option<u32>) -> Result<
     let mut load = Load::new()?;
     let loops = match loops {
         Some(loops) => loops.clamp(1, MAX_LOOPS),
-        None => load.size(),
+        None => load.size()?,
     };
     // A moment to get going, kept out of the numbers.
-    load.run(loops, Duration::from_millis(500));
+    load.run(loops, Duration::from_millis(500))?;
     let counters = Counters::start();
-    let fps = load.run(loops, Duration::from_secs_f64(seconds.clamp(1.0, 60.0)));
+    let fps = load.run(loops, Duration::from_secs_f64(seconds.clamp(1.0, 60.0)))?;
     let instances = counters.as_ref().and_then(Counters::read);
     let all = instances.as_deref().map(|i| busiest(i, None));
     let tape = instances.as_deref().zip(engine_pid).map(|(i, pid)| busiest(i, Some(pid)));

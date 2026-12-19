@@ -7,8 +7,10 @@ const ICON_DOWNLOAD = '<svg viewBox="0 0 24 24"><path d="M12 4v11M7 10.5l5 5 5-5
 
 let listening = null;
 let upd = {};
+const canDrawSettings = settingsGuard($("settings"), () => renderSettings(), () => !!listening);
 
 function renderSettings() {
+  if (!canDrawSettings()) return; // drawn once they're free again
   const s = view.settings;
   const p = view.probe;
   const recording = view.status.recording;
@@ -20,7 +22,7 @@ function renderSettings() {
 
   const html = [];
   html.push(`<section class="sec"><h3>Video</h3><div class="card">
-    ${monitors.length > 1 ? row("Monitor", select("monitor", monitors, s.monitor)) : ""}
+    ${monitors.length > 1 ? row("Monitor", select("monitor", monitors, currentMonitor()?.primary ? "" : currentMonitor()?.id)) : ""}
     ${keepRows()}
     ${row("Resolution", select("resolution", heights, s.resolution))}
     ${upscaleNote()}
@@ -326,8 +328,6 @@ async function updateClicked() {
 }
 
 function render() {
-  // Don't move a slider in use or retype a field being typed in.
-  if (document.activeElement?.matches?.("input[type=range], input.text")) return;
   renderSettings();
   renderClips();
   renderAlerts();
@@ -500,20 +500,23 @@ function replayLimitNote() {
 // Ends a key capture that was left without a key: the window lost focus or is going away. The
 // keys are all off while one runs, so this can't wait for a keypress that may never come.
 let abandonCapture = null;
+// When the app gives the keys back on its own (PAUSE_LIMIT in hotkeys.rs), so the capture ends too.
+const CAPTURE_MS = 30000;
 
 async function listenForKey(button, name) {
   if (listening) return;
   listening = name;
   button.classList.add("listening");
   button.textContent = "Press keys. Esc cancels, Backspace clears.";
-  await invoke("pause_hotkeys");
   let ended = false;
   const done = async (value) => {
     if (ended) return;
     ended = true;
+    clearTimeout(timer);
     document.removeEventListener("keydown", onKey, true);
     abandonCapture = null;
     listening = null;
+    await paused; // or the keys could go off again after this turns them on
     await invoke("resume_hotkeys");
     if (value === undefined) await refresh();
     else
@@ -534,8 +537,12 @@ async function listenForKey(button, name) {
     const combo = accelerator(e);
     if (combo) done(combo);
   };
+  // All in place before the keys go off, so a key pressed or focus lost meanwhile counts.
   document.addEventListener("keydown", onKey, true);
   abandonCapture = () => done();
+  const timer = setTimeout(abandonCapture, CAPTURE_MS);
+  const paused = invoke("pause_hotkeys").catch((err) => toast(String(err), true));
+  await paused;
 }
 
 for (const [target, type] of [[window, "blur"], [window, "pagehide"], [window, "beforeunload"], [document, "visibilitychange"]]) {
@@ -547,7 +554,10 @@ for (const [target, type] of [[window, "blur"], [window, "pagehide"], [window, "
 
 // Hotkey capture listens first and stops the event, so this only sees a free Esc.
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") Gallery.escape();
+  if (e.key !== "Escape") return;
+  const modal = [...document.querySelectorAll(".modal:not([hidden])")].pop(); // the last is on top
+  if (modal) modal.hidden = true;
+  else Gallery.escape();
 });
 
 // ---------- engine events ----------
@@ -557,7 +567,7 @@ listen("update", (e) => {
   upd = e.payload;
   renderUpdate();
 });
-listen("changed", () => !listening && refresh());
+listen("changed", refresh);
 listen("saved", (e) => {
   toast(`Saved ${e.payload.split(/[\\/]/).pop()}`);
   refresh();
@@ -579,7 +589,7 @@ Cloud.onChange(() => {
   if (!view) return;
   renderLinks();
   renderAlerts();
-  if (!document.activeElement?.matches?.("input[type=range], input.text")) renderSettings();
+  renderSettings();
 });
 
 Gallery.mount($("gallery"));

@@ -173,6 +173,8 @@ impl Settings {
     /// from a newer version) falls back to its default and the rest is kept, so one bad value
     /// can't wipe the hotkeys, folder and share key. The flag says whether anything was dropped.
     pub fn from_json_lenient(text: &str) -> (Settings, bool) {
+        // Notepad and PowerShell can save a byte order mark, which isn't JSON.
+        let text = text.trim_start_matches('\u{feff}');
         let Ok(serde_json::Value::Object(mut file)) = serde_json::from_str::<serde_json::Value>(text) else {
             return (Settings::default(), true);
         };
@@ -180,8 +182,12 @@ impl Settings {
             return (Settings::default(), true);
         };
         let mut dropped = false;
-        // A map, not a struct: `merge` would leave out every game it doesn't already have.
+        // Maps, not structs: `merge` would leave out every game and monitor it doesn't already have.
         let games = file.remove("perGame");
+        let monitor_keys = match file.get_mut("hotkeys") {
+            Some(serde_json::Value::Object(hotkeys)) => hotkeys.remove("saveMonitor"),
+            _ => None,
+        };
         merge(&mut accepted, &file, &mut dropped, &|candidate| {
             serde_json::from_value::<Settings>(serde_json::Value::Object(candidate.clone())).is_ok()
         });
@@ -196,6 +202,20 @@ impl Settings {
                         GameSettings { replay_seconds: field("replaySeconds"), bitrate_mbps: field("bitrateMbps") }
                     });
                     settings.per_game.insert(name, game);
+                }
+            }
+            Some(_) => dropped = true,
+        }
+        match monitor_keys {
+            None => {}
+            Some(serde_json::Value::Object(keys)) => {
+                for (id, key) in keys {
+                    match key {
+                        serde_json::Value::String(key) => {
+                            settings.hotkeys.save_monitor.insert(id, key);
+                        }
+                        _ => dropped = true,
+                    }
                 }
             }
             Some(_) => dropped = true,
@@ -580,5 +600,27 @@ mod tests {
         assert_eq!(s.hotkeys.save_monitor.len(), 1);
         assert_eq!(s.hotkeys.save_monitor[r"\\.\DISPLAY2"], "Alt+F2");
         assert_eq!(s.hotkeys.save_all_monitors, "");
+    }
+
+    #[test]
+    fn one_bad_monitor_key_keeps_the_others() {
+        let text = r#"{"hotkeys": {"saveClip": "F8", "overlay": 5, "saveMonitor": {"A": "Alt+F2", "B": 7, "C": "Alt+F3", "D": null}}}"#;
+        let (s, dropped) = lenient(text);
+        assert!(dropped);
+        assert_eq!((s.hotkeys.save_clip.as_str(), s.hotkeys.overlay.as_str()), ("F8", "Alt+Z"));
+        let keys: Vec<(&str, &str)> = s.hotkeys.save_monitor.iter().map(|(id, key)| (id.as_str(), key.as_str())).collect();
+        assert_eq!(keys, [("A", "Alt+F2"), ("C", "Alt+F3")]);
+        let (s, dropped) = lenient(r#"{"hotkeys": {"saveClip": "F8", "saveMonitor": ["Alt+F2"]}}"#);
+        assert!(dropped);
+        assert_eq!(s.hotkeys.save_clip, "F8");
+        assert!(s.hotkeys.save_monitor.is_empty());
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_skipped() {
+        let (s, dropped) = lenient(&format!("\u{feff}{{{KEPT}, \"fps\": 144}}"));
+        assert!(!dropped);
+        assert_kept(&s);
+        assert_eq!(s.fps, 144);
     }
 }

@@ -1,4 +1,5 @@
-//! Writes one recording on its own thread, so a slow disk can never stall capture.
+//! Writes one recording on its own thread, so a slow disk can never stall capture. The file is
+//! opened there too: creating one can take seconds when a drive has to spin up.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -71,20 +72,24 @@ pub struct Recorder {
     markers: Arc<Mutex<Vec<i64>>>,
 }
 
+/// Creates the file and writes its header.
+fn open(path: &Path, tracks: &Tracks) -> Result<Mp4Writer<BufWriter<File>>, String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    }
+    let file = File::create(path).map_err(|e| format!("can't create {}: {e}", path.display()))?;
+    Mp4Writer::new(BufWriter::with_capacity(FILE_BUFFER, file), tracks).map_err(|e| format!("can't write {}: {e}", path.display()))
+}
+
 impl Recorder {
+    /// Returns without touching the disk. A file that can't be opened shows up in `failure`, and
+    /// in what `finish` returns.
     pub fn start(path: &Path, tracks: &Tracks) -> Result<Recorder, String> {
         Recorder::start_counting(path, tracks, Arc::default())
     }
 
     /// `start`, adding to `slow_disk` each time the disk falls well behind.
     pub fn start_counting(path: &Path, tracks: &Tracks, slow_disk: Arc<AtomicU64>) -> Result<Recorder, String> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
-        }
-        let file = File::create(path).map_err(|e| format!("can't create {}: {e}", path.display()))?;
-        let mut writer = Mp4Writer::new(BufWriter::with_capacity(FILE_BUFFER, file), tracks)
-            .map_err(|e| format!("can't write {}: {e}", path.display()))?;
-
         let (tx, rx) = sync_channel::<Packet>(QUEUE);
         let bytes = Arc::new(AtomicU64::new(0));
         let failed = Arc::new(Mutex::new(None));
@@ -95,7 +100,20 @@ impl Recorder {
         let thread = std::thread::Builder::new()
             .name("recording".into())
             .spawn(move || {
+                let mut writer = match open(&p, &tracks) {
+                    Ok(writer) => writer,
+                    Err(message) => {
+                        *f.lock().unwrap() = Some(message.clone());
+                        // Keep draining until the recording is stopped, so the queue never fills.
+                        while rx.recv().is_ok() {
+                            waiting.done();
+                        }
+                        return Finished { path: p, bytes: 0, error: Some(message) };
+                    }
+                };
                 let mut error = None;
+                let mut synced = 0;
+                let mut sync_error = None;
                 while let Ok(packet) = rx.recv() {
                     waiting.done();
                     if error.is_some() {
@@ -107,7 +125,17 @@ impl Recorder {
                         *f.lock().unwrap() = Some(message.clone());
                         error = Some(message);
                     }
-                    b.store(writer.bytes(), Ordering::Relaxed);
+                    let written = writer.bytes();
+                    b.store(written, Ordering::Relaxed);
+                    // Each fragment goes to the disk as it's finished, or a power cut could take
+                    // far more than the last one. Failing at that doesn't end the recording: some
+                    // network and virtual drives can't do it, and what they hold still plays.
+                    if error.is_none() && sync_error.is_none() && written > synced {
+                        synced = written;
+                        if let Err(e) = writer.sync_with(|out| out.get_ref().sync_data()) {
+                            sync_error = Some(format!("the disk reported a problem during the recording, part of it may be damaged: {e}"));
+                        }
+                    }
                 }
                 // After a write failure the file is left as it is: the fragments already on disk
                 // play as a fragmented MP4, and finishing would hide them behind an index that
@@ -123,7 +151,7 @@ impl Recorder {
                     out.flush()?;
                     out.get_ref().sync_data()
                 }) {
-                    Ok((_, size)) => Finished { path: p, bytes: size, error },
+                    Ok((_, size)) => Finished { path: p, bytes: size, error: sync_error },
                     Err(e) => {
                         let error = Some(format!("couldn't finish {}: {e}", p.display()));
                         Finished { path: p, bytes: written, error }
@@ -260,6 +288,34 @@ mod tests {
         assert_eq!(finished.bytes, on_disk);
         assert!(on_disk > 90 * 1000);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_file_that_cant_be_opened_is_reported_without_blocking() {
+        // A file where the folder should be, so neither it nor the recording can be created.
+        let blocker = scratch("blocker");
+        std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        std::fs::write(&blocker, b"x").unwrap();
+        let path = blocker.join("game.mp4");
+        let recorder = Recorder::start(&path, &tracks()).unwrap();
+        for _ in 0..500 {
+            if recorder.failure().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(recorder.failure().is_some_and(|m| m.contains("can't create")));
+        // More than the queue holds: the thread has to go on taking packets off it.
+        for n in 0..QUEUE as i64 * 2 {
+            recorder.push(Packet { track: 0, pts: n, key: n == 0, data: Arc::new(vec![7]) });
+            if n % 1024 == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let finished = recorder.finish();
+        assert_eq!((finished.path, finished.bytes), (path, 0));
+        assert!(finished.error.is_some_and(|m| m.contains("can't create")));
+        let _ = std::fs::remove_file(blocker);
     }
 
     #[test]

@@ -12,10 +12,11 @@ use crate::{supervisor, update};
 
 const TRAY_ID: &str = "tape";
 
-/// Light, recording wanted, replay on, problem, update on offer.
-type Shown = (Light, bool, bool, Option<String>, Option<String>);
+/// Light, recording wanted, replay on, problem, update on offer and whether it can be installed now.
+type Shown = (Light, bool, bool, Option<String>, Option<(String, bool)>);
 
-/// What the tray currently shows, to avoid touching it when nothing changed.
+/// What the tray currently shows, to avoid touching it when nothing changed. Only used on the main
+/// thread, along with the tray itself, so the two can't get out of step.
 static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
 
 fn icon(light: Light) -> tauri::Result<Image<'static>> {
@@ -31,7 +32,6 @@ fn icon(light: Light) -> tauri::Result<Image<'static>> {
 fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let shared = app.state::<Shared>();
     let settings = shared.settings.lock().unwrap().clone();
-    let recording = shared.status.lock().unwrap().recording;
     // Not the status: after an engine crash mid-recording that says stopped while the supervisor
     // brings it back, and "Start recording" there would cancel the resume.
     let wanted = shared.recording_wanted.load(Ordering::Relaxed);
@@ -43,15 +43,20 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     menu.append(&MenuItem::with_id(app, "record", label(record, &keys.toggle_recording), true, None::<&str>)?)?;
     menu.append(&CheckMenuItem::with_id(app, "replay", label("Instant replay", &keys.toggle_replay), true, settings.replay, None::<&str>)?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
-    if let Some(version) = update::status(app).available {
-        // Updating restarts the engine, so it waits for a recording to end.
-        let free = !recording && !wanted;
+    if let Some((version, free)) = update_on_offer(app) {
         menu.append(&MenuItem::with_id(app, "update", format!("Update to tape {version}"), free, None::<&str>)?)?;
     }
     menu.append(&MenuItem::with_id(app, "folder", "Open clips folder", true, None::<&str>)?)?;
     menu.append(&MenuItem::with_id(app, "open", "Open tape", true, None::<&str>)?)?;
     menu.append(&MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?)?;
     Ok(menu)
+}
+
+/// The version on offer, and whether it can be installed now. Updating restarts the engine, so it
+/// waits for a recording to end and for saves to finish.
+fn update_on_offer(app: &AppHandle) -> Option<(String, bool)> {
+    let version = update::status(app).available?;
+    Some((version, update::blocked(app).is_none()))
 }
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
@@ -89,8 +94,15 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Brings the icon, tooltip and menu up to date. Cheap when nothing changed.
+/// Brings the icon, tooltip and menu up to date. Cheap when nothing changed. The work is sent to
+/// the main thread and not waited for: that thread can be busy for seconds, which the supervisor
+/// mustn't be. Each refresh reads the state when it runs, so the last one always shows the latest.
 pub fn refresh(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || refresh_now(&handle));
+}
+
+fn refresh_now(app: &AppHandle) {
     // Before anything is remembered as shown: this runs once before the tray exists.
     let Some(tray) = app.tray_by_id(TRAY_ID) else { return };
     let shared = app.state::<Shared>();
@@ -105,7 +117,7 @@ pub fn refresh(app: &AppHandle) {
         health.light = Light::Trouble;
         health.problem = Some(format!("{save_key} is taken by another app, so it can't save clips"));
     }
-    let now = (health.light, wanted, replay, health.problem.clone(), update::status(app).available);
+    let now = (health.light, wanted, replay, health.problem.clone(), update_on_offer(app));
     {
         let mut shown = SHOWN.lock().unwrap();
         if shown.as_ref() == Some(&now) {

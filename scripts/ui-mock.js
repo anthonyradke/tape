@@ -9,7 +9,7 @@
     replayMonitors: q.get("kept") ? ["\\\\.\\DISPLAY2", "\\\\.\\DISPLAY3"] : [], saveMonitors: q.get("kept") ? ["\\\\.\\DISPLAY1", "\\\\.\\DISPLAY3"] : [],
     resolution: 0, fps: 60, codec: "h264", bitrateMbps: 50, preset: "balanced", capture: "auto",
     showCursor: true, replay: scene !== "off", replaySeconds: 120, shortClipSeconds: 30, systemAudio: "default", excludeTapeAudio: true, microphone: scene === "replay" ? "" : "mic-1",
-    systemVolume: 100, micVolume: 100, separateTracks: false,
+    systemVolume: 100, micVolume: 100, micDelayMs: 0, separateTracks: false,
     shareServer: q.get("cloud") === "off" ? "" : "https://tape-clips.example.workers.dev", shareKey: q.get("cloud") === "off" ? "" : "not-a-real-key",
     hotkeys: { saveClip: "Alt+F10", toggleRecording: "Alt+F9", toggleReplay: "Alt+Shift+F10", overlay: "Alt+Z", marker: "Alt+F8", shortClip: "Alt+F11", shareClip: "", saveAllMonitors: "", saveMonitor: q.get("kept") ? { "\\\\.\\DISPLAY3": "Alt+F3" } : {} }, sounds: true,
     perGame: { Fortnite: { replaySeconds: 300 }, "Counter-Strike 2": { bitrateMbps: 80 } },

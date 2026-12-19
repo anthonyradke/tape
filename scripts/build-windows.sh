@@ -12,5 +12,7 @@ TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$(cat "$HOME/.tauri/tape.key.password")
 export TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 (cd app/src-tauri && cargo tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc)
 mkdir -p dist
-cp target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe* dist/
+# Only this version's: installers of earlier builds stay in the bundle folder.
+version=$(sed -n 's/^ *"version": "\([^"]*\)".*/\1/p' app/src-tauri/tauri.conf.json)
+cp "target/x86_64-pc-windows-msvc/release/bundle/nsis/tape_${version}_"*-setup.exe* dist/
 ls -la dist

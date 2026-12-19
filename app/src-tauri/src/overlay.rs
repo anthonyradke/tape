@@ -143,11 +143,12 @@ fn close_when_game_left(app: &AppHandle, opened: u32) {
 pub fn hide(app: &AppHandle) {
     let Some(window) = app.get_webview_window(LABEL) else { return };
     let _ = app.emit_to(LABEL, "overlay-hidden", ());
-    hotkeys::grab_escape(app, false);
     // Only if the panel took the focus, from a click say. If the player went to another window,
     // they stay there.
     let had_focus = is_foreground(&window);
     hide_window(&window);
+    // Only once it's hidden: `hotkeys::register` takes Esc again whenever it finds the panel open.
+    hotkeys::grab_escape(app, false);
     if had_focus {
         give_focus_back();
     }

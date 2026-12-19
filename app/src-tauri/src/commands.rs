@@ -16,6 +16,7 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::cue::{self, Cue};
 use crate::hotkeys;
+use crate::library::same_path;
 use crate::state::{self, Health, Shared};
 use crate::{overlay, supervisor, tray};
 
@@ -157,7 +158,8 @@ pub(crate) fn all_clips(app: &AppHandle) -> Vec<ClipFile> {
         (status.recording_path.clone(), status.finishing.clone())
     };
     // Shown once the engine says they're finished (the gallery reloads on Saved).
-    clips.retain(|c| Some(&c.path) != writing.as_ref() && !finishing.contains(&c.path));
+    let busy: Vec<&Path> = writing.iter().chain(&finishing).map(Path::new).collect();
+    clips.retain(|c| !busy.iter().any(|b| same_path(b, Path::new(&c.path))));
     for c in &mut clips {
         c.starred = stars.has(&c.path);
         // Only recordings are ever written in fragments; clips go to disk in one piece.
@@ -258,15 +260,19 @@ pub fn view(app: AppHandle) -> View {
         .filter(|name| name != tape_core::game::DESKTOP)
         .collect();
     games.sort_by_key(|name| name.to_lowercase());
-    // One lock for both: a guard taken inside the struct expression lives to the end of the
-    // statement, so locking the probe again there would deadlock.
+    // Each lock on its own: a guard taken inside the struct expression lives to the end of the
+    // statement, so every one would be held through the autostart and process checks below.
     let probe = shared.probe.lock().unwrap().clone();
+    let status = shared.status.lock().unwrap().clone();
+    let health = shared.health.lock().unwrap().clone();
+    let hotkey_errors = shared.hotkey_errors.lock().unwrap().clone();
+    let self_test = shared.self_test.lock().unwrap().clone();
     let view = View {
         replay_ram: settings.replay_ram_total(&main_monitor(&settings, &probe)),
-        status: shared.status.lock().unwrap().clone(),
+        status,
         probe,
-        health: shared.health.lock().unwrap().clone(),
-        hotkey_errors: shared.hotkey_errors.lock().unwrap().clone(),
+        health,
+        hotkey_errors,
         clips,
         games,
         folder: folder.display().to_string(),
@@ -274,7 +280,7 @@ pub fn view(app: AppHandle) -> View {
         overlay_running: overlay_running(),
         version: env!("CARGO_PKG_VERSION"),
         log_path: shared.log_path.display().to_string(),
-        self_test: shared.self_test.lock().unwrap().clone(),
+        self_test,
         ui_test: std::env::var_os(UI_TEST).is_some(),
         settings,
     };

@@ -5,9 +5,12 @@
 // Windows can report a lost focus while a window is still being brought forward.
 const IGNORE_BLUR_MS = 600;
 let openedAt = Date.now();
+// The window is kept for a while after it closes, and still hears of every clip saved.
+let visible = true;
+const canDrawSettings = settingsGuard($("ov-settings"), () => renderSettings());
 
-function render() {
-  if (document.activeElement?.matches?.("input[type=range]")) return; // don't move a slider in use
+function renderSettings() {
+  if (!canDrawSettings()) return; // drawn once they're free again
   const { settings: s, probe: p, status } = view;
   $("ov-settings").innerHTML = `<section class="sec"><h3>Video</h3><div class="card">
       ${row("Resolution", select("resolution", heightOptions(), s.resolution))}
@@ -24,6 +27,11 @@ function render() {
       ${row("Microphone", select("microphone", deviceOptions(p.inputs, s.microphone, "Off"), s.microphone))}
     </div></section>
     <div class="ov-more"><button class="btn sm ghost press" data-act="settings">All settings</button></div>`;
+}
+
+function render() {
+  const { settings: s, status } = view;
+  renderSettings();
   $("k-clip").textContent = s.hotkeys.saveClip;
   $("k-rec").textContent = s.hotkeys.toggleRecording;
   $("k-short").textContent = s.hotkeys.shortClip;
@@ -82,14 +90,24 @@ function showPane(name) {
   if (name === "clips") Gallery.load();
 }
 
-function hide() {
+function closed() {
+  visible = false;
+  Gallery.sleep(true); // before the player stops, which would go back to making thumbnails
   Gallery.stop();
+}
+
+function hide() {
+  closed();
   invoke("hide_overlay");
 }
 
 async function opened() {
   openedAt = Date.now();
+  visible = true;
+  Gallery.sleep(false);
+  document.activeElement?.blur(); // a slider left focused last time would hold the settings back
   await refresh();
+  if (!visible) return; // closed again already
   showPane(localStorage.getItem("pane") || "settings");
 }
 
@@ -135,10 +153,10 @@ listen("error", (e) => toast(e.payload, true));
 listen("saved", (e) => {
   toast(`Saved ${e.payload.split(/[\\/]/).pop()}`);
   refresh();
-  if (document.body.dataset.pane === "clips") Gallery.load();
+  if (visible && document.body.dataset.pane === "clips") Gallery.load(); // else when it's next opened
 });
 listen("overlay-shown", opened);
-listen("overlay-hidden", () => Gallery.stop());
+listen("overlay-hidden", closed);
 
 // No renaming here: typing would need the keyboard the game is holding.
 Gallery.mount($("gallery"), (open) => invoke("overlay_player", { open }), { rename: false, browse: false });

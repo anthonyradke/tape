@@ -44,6 +44,8 @@ impl Library {
     fn load() -> Result<Library, String> {
         unsafe {
             let module = LoadLibraryW(w!("nvEncodeAPI64.dll")).map_err(|e| format!("NVENC isn't available, is the NVIDIA driver installed? ({e})"))?;
+            // Owns the module from here on, so it's let go of whichever way this ends.
+            let mut library = Library { module, api: Box::new(zeroed()) };
             let symbol = |name| GetProcAddress(module, name).ok_or("nvEncodeAPI64.dll is missing an entry point".to_string());
             let max: MaxVersion = transmute(symbol(s!("NvEncodeAPIGetMaxSupportedVersion"))?);
             let create: CreateInstance = transmute(symbol(s!("NvEncodeAPICreateInstance"))?);
@@ -57,10 +59,9 @@ impl Library {
                     have.0, have.1
                 ));
             }
-            let mut api: Box<NV_ENCODE_API_FUNCTION_LIST> = Box::new(zeroed());
-            api.version = FUNCTION_LIST_VER;
-            check(create(api.as_mut()), "function table")?;
-            Ok(Library { module, api })
+            library.api.version = FUNCTION_LIST_VER;
+            check(create(library.api.as_mut()), "function table")?;
+            Ok(library)
         }
     }
 }
@@ -101,10 +102,12 @@ fn open_session(library: &Library, device: &ID3D11Device) -> Result<*mut c_void,
     params.device = device.as_raw();
     params.apiVersion = API_VERSION;
     let mut session = null_mut();
-    check(
-        unsafe { library.api.nvEncOpenEncodeSessionEx.unwrap()(&mut params, &mut session) },
-        "session",
-    )?;
+    let status = unsafe { library.api.nvEncOpenEncodeSessionEx.unwrap()(&mut params, &mut session) };
+    if status != NV_ENC_SUCCESS && !session.is_null() {
+        // A session that failed to open can still count against the driver's limit until destroyed.
+        unsafe { library.api.nvEncDestroyEncoder.unwrap()(session) };
+    }
+    check(status, "session")?;
     Ok(session)
 }
 

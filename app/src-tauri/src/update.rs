@@ -22,6 +22,8 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const FIRST_CHECK: Duration = Duration::from_secs(30);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
+const STILL_SAVING: &str = "Still saving, try again in a moment.";
+
 #[derive(Default)]
 pub struct Shared {
     status: Mutex<Status>,
@@ -122,10 +124,33 @@ fn updater(app: &AppHandle) -> tauri_plugin_updater::Result<tauri_plugin_updater
         .build()
 }
 
-fn recording(app: &AppHandle) -> bool {
+/// Why updating has to wait, if it does: it stops the engine, which would cut short a recording or
+/// lose a file still being written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocked {
+    Recording,
+    Saving,
+}
+
+impl Blocked {
+    fn why(recording: bool, saving: bool) -> Option<Blocked> {
+        if recording {
+            Some(Blocked::Recording)
+        } else if saving {
+            Some(Blocked::Saving)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn blocked(app: &AppHandle) -> Option<Blocked> {
     let shared = app.state::<state::Shared>();
-    let recording = shared.status.lock().unwrap().recording;
-    recording || shared.recording_wanted.load(Ordering::Relaxed)
+    let (recording, finishing) = {
+        let status = shared.status.lock().unwrap();
+        (status.recording, !status.finishing.is_empty())
+    };
+    Blocked::why(recording || shared.recording_wanted.load(Ordering::Relaxed), finishing || supervisor::saving())
 }
 
 pub async fn check(app: &AppHandle) {
@@ -161,8 +186,10 @@ pub async fn check(app: &AppHandle) {
 
 /// Downloads, verifies and runs the installer, which restarts tape. Only returns on failure.
 pub async fn install(app: &AppHandle) -> Result<(), String> {
-    if recording(app) {
-        return Err("Stop the recording first.".into());
+    match blocked(app) {
+        Some(Blocked::Recording) => return Err("Stop the recording first.".into()),
+        Some(Blocked::Saving) => return Err(STILL_SAVING.into()),
+        None => {}
     }
     let mut update = app.state::<Shared>().pending.lock().unwrap().clone().ok_or("No update to install.")?;
     update.timeout = Some(DOWNLOAD_TIMEOUT);
@@ -184,10 +211,12 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
             || {},
         )
         .await;
-    let err = match downloaded {
-        // A recording started while it downloaded would be cut short by stopping the engine.
-        Ok(_) if recording(app) => "A recording started during the download. Stop it, then update again.".to_string(),
-        Ok(bytes) => match update.install(bytes) {
+    // Looked at again: a recording or save may have started while it downloaded.
+    let err = match (downloaded, blocked(app)) {
+        (Err(e), _) => e.to_string(),
+        (Ok(_), Some(Blocked::Recording)) => "A recording started during the download. Stop it, then update again.".to_string(),
+        (Ok(_), Some(Blocked::Saving)) => STILL_SAVING.to_string(),
+        (Ok(bytes), None) => match update.install(bytes) {
             Ok(()) => "The installer didn't start.".to_string(),
             Err(e) if TORN_DOWN.load(Ordering::Relaxed) => {
                 // The engine, tray and windows are gone by now. Starting over brings them back, and
@@ -197,7 +226,6 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
             }
             Err(e) => e.to_string(),
         },
-        Err(e) => e.to_string(),
     };
     set(app, |s| {
         s.progress = None;
@@ -252,6 +280,14 @@ mod tests {
         let mut s = Status { progress: Some(40), ..Status::default() };
         assert!(!s.start_check());
         assert!(!s.checking);
+    }
+
+    #[test]
+    fn updating_waits_for_recordings_and_saves() {
+        assert_eq!(Blocked::why(false, false), None);
+        assert_eq!(Blocked::why(false, true), Some(Blocked::Saving));
+        // A save ends by itself, so with both the recording is what to say.
+        assert_eq!(Blocked::why(true, true), Some(Blocked::Recording));
     }
 
     #[test]

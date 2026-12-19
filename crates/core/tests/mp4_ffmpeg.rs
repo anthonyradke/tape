@@ -618,9 +618,10 @@ fn a_crashed_recording_is_repaired() {
     assert_eq!(frames_of(&probe(&out), "video"), [120]);
 }
 
-/// Power lost in the middle of writing a fragment: the part of it that made it is dropped.
+/// Power lost in the middle of writing a fragment: the part of it that made it stays in the file but
+/// isn't played.
 #[test]
-fn a_repair_drops_a_fragment_cut_short() {
+fn a_repair_leaves_out_a_fragment_cut_short() {
     if !have_ffmpeg() {
         return;
     }
@@ -631,6 +632,8 @@ fn a_repair_drops_a_fragment_cut_short() {
     fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(len - 5000).unwrap();
     let repaired = tape_core::mp4::repair::repair(&path).unwrap();
     assert!(repaired.dropped > 0);
+    assert!(fs::metadata(&path).unwrap().len() > len - 5000, "nothing may be cut off");
+    assert_eq!(top_level_boxes(&path), ["ftyp", "free", "mdat", "moov"]);
     decode_clean(&path);
     assert_eq!(frames_of(&probe(&path), "video"), [120]);
 }

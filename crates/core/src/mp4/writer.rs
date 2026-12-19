@@ -119,6 +119,13 @@ impl<W: Write + Seek> Mp4Writer<W> {
         self.bytes
     }
 
+    /// Calls `sync` to get every fragment written so far onto the disk. Worth doing each time
+    /// `bytes` grows, which is when a fragment has just been written and flushed.
+    pub fn sync_with(&mut self, sync: impl FnOnce(&mut W) -> io::Result<()>) -> io::Result<()> {
+        self.check()?;
+        sync(&mut self.out)
+    }
+
     /// After an error every later call fails too: what is on disk is then only the fragments
     /// written before it, which still play, and anything more would point at the wrong bytes.
     pub fn push(&mut self, packet: &Packet, timescale: u32) -> io::Result<()> {
@@ -457,6 +464,29 @@ mod tests {
             i += size as usize;
         }
         out
+    }
+
+    #[test]
+    fn syncing_as_bytes_grows_covers_every_fragment() {
+        let t = tracks();
+        let mut w = Mp4Writer::new(Cursor::new(Vec::new()), &t).unwrap();
+        let mut synced = 0;
+        let mut states = Vec::new();
+        for n in 0..70 {
+            w.push(&frame(n), 10).unwrap();
+            if w.bytes() > synced {
+                synced = w.bytes();
+                w.sync_with(|out| {
+                    states.push(top_level(out.get_ref()));
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
+        let fragments: Vec<usize> = states.iter().map(|s| s.iter().filter(|b| *b == "mdat").count()).collect();
+        assert_eq!(fragments, [1, 2, 3]);
+        assert!(w.sync_with(|_| Err(io::Error::other("no"))).is_err());
+        assert!(w.finish().is_ok(), "a failed sync doesn't fail the file");
     }
 
     #[test]

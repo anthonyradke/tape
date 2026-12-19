@@ -16,6 +16,7 @@ mod win;
 use std::sync::Arc;
 
 use backend::Backend;
+use tape_core::settings::Settings;
 
 pub use engine::run;
 
@@ -41,11 +42,15 @@ pub fn main() -> i32 {
 /// so inside a running engine the test would collide with replay and blame Desktop Duplication.
 pub fn self_test(path: &std::path::Path, settings: Option<&std::path::Path>) -> i32 {
     let backend = platform_backend();
-    let settings = settings
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
-    let report = backend.self_test(&settings);
+    // Read the way the app reads it, so the test runs with the settings the app does.
+    let (settings, dropped) = match settings.and_then(|p| std::fs::read_to_string(p).ok()) {
+        Some(text) => Settings::from_json_lenient(&text),
+        None => (Settings::default(), false),
+    };
+    let mut report = backend.self_test(&settings.normalized());
+    if dropped {
+        report = format!("{}\n\nSettings\n  Some of the settings file couldn't be read, so defaults stood in for that part\n", report.trim_end());
+    }
     match std::fs::write(path, &report) {
         Ok(()) => 0,
         Err(e) => {

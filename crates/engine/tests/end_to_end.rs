@@ -1,6 +1,6 @@
 //! Runs the real engine process on the fake backend, talks to it over the real protocol, and has
 //! ffprobe read what it writes. Covers what a user would notice: clips, recordings, keeping
-//! going through failures. Skips if ffmpeg isn't installed.
+//! going through failures. Skips if ffmpeg and ffprobe aren't installed.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -16,7 +16,7 @@ use tape_core::mp4::codec::nal_units;
 const GOP: usize = 60;
 
 fn have_ffmpeg() -> bool {
-    Command::new("ffmpeg").arg("-version").output().is_ok()
+    ["ffmpeg", "ffprobe"].iter().all(|tool| Command::new(tool).arg("-version").output().is_ok())
 }
 
 fn ffmpeg(args: &[&str]) {
@@ -322,6 +322,9 @@ fn encoder_failure_recovers_without_losing_the_recording_or_the_buffer() {
 
 #[test]
 fn hung_driver_goes_quiet_so_the_host_can_replace_the_process() {
+    if !have_ffmpeg() {
+        return;
+    }
     let mut e = Engine::start("hang", &[("TAPE_FAKE_HANG_AFTER", "30")]);
     e.configure(json!({}));
     e.wait_status(5, "running", |s| s["video"]["running"] == true);
@@ -527,6 +530,9 @@ fn audio_device_loss_does_not_touch_video() {
 
 #[test]
 fn a_paused_capture_is_reported_as_transient_and_keeps_the_buffer_going() {
+    if !have_ffmpeg() {
+        return;
+    }
     // Late enough that a status report always comes before the pause, which starts with the
     // first report otherwise and makes the first check race it.
     let mut e = Engine::start("paused", &[("TAPE_FAKE_PAUSE_AFTER", "120")]);
@@ -541,12 +547,75 @@ fn a_paused_capture_is_reported_as_transient_and_keeps_the_buffer_going() {
 
 #[test]
 fn saving_with_replay_off_says_so() {
+    if !have_ffmpeg() {
+        return;
+    }
     let mut e = Engine::start("off", &[]);
     e.configure(json!({"replay": false}));
     e.send(json!({"cmd": "saveClip"}));
     let event = e.wait(5, "error", |ev| ev["evt"] == "error");
     assert_eq!(event["clip"], true);
     assert_eq!(event["message"], "Instant replay is off");
+}
+
+#[test]
+fn stopping_a_recording_that_never_got_a_frame_says_so() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let mut e = Engine::start("no-frame", &[]);
+    // Without settings nothing is captured, so the recording waits for a first frame.
+    e.send(json!({"cmd": "startRecording"}));
+    e.wait_status(5, "waiting to record", |s| s["recording"] == true);
+    e.send(json!({"cmd": "stopRecording"}));
+    let event = e.wait(5, "error", |ev| ev["evt"] == "error");
+    assert!(event["message"].as_str().unwrap().contains("Nothing was recorded"), "{event}");
+    assert_eq!((&event["clip"], &event["stopped"]), (&json!(false), &json!(false)), "the host knows it stopped: {event}");
+    // Stopping with nothing to stop isn't worth a word.
+    e.send(json!({"cmd": "stopRecording"}));
+    e.send(json!({"cmd": "addMarker"}));
+    let event = e.wait(5, "marker answer", |ev| ev["evt"] == "marked" || ev["evt"] == "error");
+    assert_eq!(event["evt"], "marked", "{event}");
+    assert!(e.mp4s().is_empty());
+}
+
+#[test]
+fn clips_being_saved_are_finished_after_the_host_stops_listening() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let mut e = Engine::start("deaf-host", &[("TAPE_FAKE_MONITORS", "2")]);
+    e.configure(json!({"replaySeconds": 5, "replayMonitors": ["fake2"]}));
+    e.wait_status(15, "both monitors buffered", |s| {
+        let monitors = s["monitors"].as_array().unwrap();
+        monitors.len() == 2 && monitors.iter().all(|m| m["replaySeconds"].as_f64().unwrap() >= 2.0)
+    });
+    // The reader gives up at the next status and closes the pipe, and the one after fails to write.
+    e.events = channel().1;
+    std::thread::sleep(Duration::from_millis(1800));
+    e.send(json!({"cmd": "saveClip", "monitors": ["fake", "fake2"]}));
+    e.stdin = None;
+    assert!(wait_exit(&mut e.child, 10), "engine should exit with its host");
+    let files = e.mp4s();
+    assert_eq!(files.len(), 2, "{files:?}");
+    for file in &files {
+        decode_clean(file);
+    }
+}
+
+#[cfg(not(windows))] // there the self-test is of the real hardware
+#[test]
+fn the_self_test_keeps_good_settings_and_reports_bad_ones() {
+    let dir = run_dir();
+    let (settings, report) = (dir.join("settings.json"), dir.join("self-test.txt"));
+    let read = |text: &str| {
+        fs::write(&settings, text).unwrap();
+        assert_eq!(tape_engine::self_test(&report, Some(&settings)), 0);
+        fs::read_to_string(&report).unwrap()
+    };
+    assert!(!read(r#"{"fps": 30}"#).contains("couldn't be read"));
+    let bad = read(r#"{"fps": "fast", "replaySeconds": 30}"#);
+    assert!(bad.starts_with("fake backend") && bad.contains("couldn't be read"), "{bad}");
 }
 
 #[test]
@@ -632,6 +701,9 @@ fn tapes_own_sounds_are_left_out_of_default_game_audio_where_windows_allows() {
 
 #[test]
 fn the_probe_reports_ram_and_the_replay_limit() {
+    if !have_ffmpeg() {
+        return;
+    }
     let mut e = Engine::start("probe-ram", &[]);
     e.send(json!({"cmd": "probe"}));
     let probe = e.wait(5, "probe", |ev| ev["evt"] == "probe")["probe"].clone();

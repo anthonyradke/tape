@@ -111,6 +111,16 @@ fn main() {
                 let app = window.app_handle().clone();
                 std::thread::spawn(move || hotkeys::resume_if_paused(&app));
             }
+            // However the panel went (its webview crashed, say), the game gets Esc back. Unless it
+            // has been opened again by the time this runs.
+            if window.label() == "overlay" && matches!(event, WindowEvent::Destroyed) {
+                let app = window.app_handle().clone();
+                std::thread::spawn(move || {
+                    if !overlay::is_open(&app) {
+                        hotkeys::grab_escape(&app, false);
+                    }
+                });
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::view,

@@ -157,6 +157,8 @@ impl Sink {
 
         if key {
             if let Some(path) = s.pending.take() {
+                // Only starts the writer's thread. The file is opened there, since this holds the
+                // lock every other track and monitor control waits on.
                 match Recorder::start_counting(&path, tracks, self.slow_disk.clone()) {
                     Ok(recorder) => s.active = Some(Active { recorder, started_us: us }),
                     Err(e) => s.failure = Some(e),
@@ -478,6 +480,33 @@ mod tests {
         // The lock is free: another frame goes straight in.
         sink.video(&format(1), 1, false, vec![0; 100]);
         assert_eq!(sink.frames(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_recording_that_cant_be_created_fails_without_stopping_capture() {
+        let dir = std::env::temp_dir().join(format!("tape-sink-unopened-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), b"x").unwrap();
+        let path = dir.join("file").join("game.mp4");
+        let sink = Sink::new(true, 10);
+        sink.start_recording(path.clone());
+        sink.video(&format(1), 0, true, vec![0; 100]);
+        let mut failure = None;
+        for _ in 0..500 {
+            failure = sink.take_failure();
+            if failure.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(failure.is_some_and(|m| m.contains("can't create")));
+        sink.video(&format(1), 1, false, vec![0; 100]);
+        assert_eq!(sink.clip(10).unwrap().packets.len(), 2);
+        let finished = sink.stop_recording().unwrap();
+        assert_eq!((finished.path, finished.bytes), (path, 0));
+        assert!(finished.error.is_some());
+        assert!(!sink.is_recording());
         let _ = std::fs::remove_dir_all(dir);
     }
 

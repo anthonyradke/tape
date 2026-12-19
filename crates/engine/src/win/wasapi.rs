@@ -107,6 +107,31 @@ fn qpc_100ns() -> i64 {
     (counter as i128 * 10_000_000 / frequency.max(1) as i128) as i64
 }
 
+/// A timestamp further than this from now is wrong whatever the driver says about it.
+const PLAUSIBLE_US: i64 = 1_000_000;
+/// Share of the way to the clock an untimed packet moves, one over this: small enough not to be
+/// heard, and enough that a driver that never gives a time can't slide away from the picture.
+const SETTLE: i64 = 64;
+
+/// Where a packet starts, in engine microseconds. `stamped`: the driver's timestamp, if it gave
+/// one. `estimate`: the start of a packet that ended just now. `previous_end`: where the packet
+/// before it ended. Without a usable timestamp packets follow on from each other, since several
+/// read at once would otherwise all land on the estimate, on top of each other. `newest`: no other
+/// packet is waiting behind it, so the estimate is a good one.
+fn packet_start(stamped: Option<i64>, estimate: i64, previous_end: Option<i64>, discontinuity: bool, newest: bool) -> i64 {
+    let plausible = |at: &i64| (at - estimate).abs() <= PLAUSIBLE_US;
+    if let Some(at) = stamped.filter(plausible) {
+        return at;
+    }
+    match previous_end.filter(plausible) {
+        // Sound was lost in between, so it starts later than where the last packet ended.
+        Some(end) if discontinuity => end.max(estimate),
+        Some(end) if newest => end + (estimate - end) / SETTLE,
+        Some(end) => end,
+        None => estimate,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Sample {
     Float32,
@@ -149,6 +174,8 @@ pub struct Input {
     silence: SilenceMeter,
     /// Packets read so far. The first one is often flagged as a discontinuity, which means nothing.
     packets: u64,
+    /// Where the last packet ended, in engine microseconds.
+    previous_end: Option<i64>,
     /// Process loopback wants an event to signal, though packets are polled for here.
     event: Option<HANDLE>,
     /// Process loopback leaving tape's processes out.
@@ -339,6 +366,7 @@ impl Input {
             format: layout.text,
             silence: SilenceMeter::new(Instant::now()),
             packets: 0,
+            previous_end: None,
             event: None,
             excludes_tape: false,
         })
@@ -396,10 +424,12 @@ impl AudioInput for Input {
 
             // Some drivers leave the timestamp empty, or flag it as wrong, after a glitch.
             let bad_time = qpc == 0 || flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0;
-            let estimate = self.clock.now_us() - frames as i64 * 1_000_000 / self.rate as i64;
-            let stamped = (qpc as i64 - self.origin_100ns) / 10;
-            // A timestamp a second away from now is wrong whatever the driver says about it.
-            let at_us = if bad_time || (stamped - estimate).abs() > 1_000_000 { estimate } else { stamped };
+            let length = frames as i64 * 1_000_000 / self.rate as i64;
+            let stamped = (!bad_time).then(|| (qpc as i64 - self.origin_100ns) / 10);
+            // An error here is left for the next time round the loop, which asks again.
+            let newest = unsafe { self.capture.GetNextPacketSize() }.is_ok_and(|waiting| waiting == 0);
+            let at_us = packet_start(stamped, self.clock.now_us() - length, self.previous_end, discontinuity, newest);
+            self.previous_end = Some(at_us + length);
             self.stereo.clear();
             to_stereo(&self.pcm, self.channels, &mut self.stereo);
             let mut stereo = Vec::with_capacity(self.stereo.len() + 16);
@@ -430,6 +460,46 @@ impl Drop for Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packets_without_a_timestamp_follow_on_from_each_other() {
+        let (now, length) = (5_000_000, 10_000);
+        // Three read at once: one estimate for all of them.
+        let estimate = now - length;
+        let mut end = None;
+        let starts: Vec<i64> = (0..3)
+            .map(|_| {
+                let at = packet_start(None, estimate, end, false, false);
+                end = Some(at + length);
+                at
+            })
+            .collect();
+        assert_eq!(starts, [estimate, estimate + length, estimate + 2 * length]);
+        // Too long since the last one to have followed it.
+        assert_eq!(packet_start(None, estimate, Some(estimate - 1_500_000), false, true), estimate);
+        // Sound lost in between: no earlier than now, and never over the last packet.
+        assert_eq!(packet_start(None, estimate, Some(estimate - 300_000), true, true), estimate);
+        assert_eq!(packet_start(None, estimate, Some(estimate + 5_000), true, true), estimate + 5_000);
+    }
+
+    #[test]
+    fn a_driver_that_never_gives_a_time_stays_with_the_clock() {
+        // An hour of 10 ms packets from a device running 100 ppm slow.
+        let (mut end, mut estimate) = (None, 0);
+        for n in 0..360_000 {
+            estimate = n * 10_001;
+            end = Some(packet_start(None, estimate, end, false, true) + 10_000);
+        }
+        let off = end.unwrap() - 10_000 - estimate;
+        assert!(off.abs() < 1_000, "{off} us off");
+    }
+
+    #[test]
+    fn a_good_timestamp_wins_and_one_far_from_now_does_not() {
+        assert_eq!(packet_start(Some(4_990_000), 5_000_000, Some(4_000_000), false, true), 4_990_000);
+        assert_eq!(packet_start(Some(1_000_000), 5_000_000, Some(4_900_000), false, false), 4_900_000);
+        assert_eq!(packet_start(Some(1_000_000), 5_000_000, None, false, true), 5_000_000);
+    }
 
     /// Activation used to free its parameters twice, which killed the process with
     /// STATUS_HEAP_CORRUPTION whether or not there was an output to capture.

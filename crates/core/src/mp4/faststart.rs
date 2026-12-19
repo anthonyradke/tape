@@ -5,6 +5,7 @@
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::Path;
 
 /// Boxes whose children hold the chunk offset tables.
@@ -45,8 +46,8 @@ pub(crate) fn top_level(file: &mut File) -> io::Result<Vec<([u8; 4], u64, u64)>>
     Ok(boxes)
 }
 
-/// Adds `shift` to every chunk offset under `data`, a run of boxes.
-fn shift_offsets(data: &mut [u8], shift: u64) -> io::Result<()> {
+/// Adds `shift` to every chunk offset under `data`, a run of boxes, that points into `moved`.
+fn shift_offsets(data: &mut [u8], shift: u64, moved: &Range<u64>) -> io::Result<()> {
     let mut at = 0;
     while at + 8 <= data.len() {
         let size = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
@@ -57,7 +58,7 @@ fn shift_offsets(data: &mut [u8], shift: u64) -> io::Result<()> {
         }
         let body = &mut data[at + 8..at + size];
         if CONTAINERS.iter().any(|c| **c == kind) {
-            shift_offsets(body, shift)?;
+            shift_offsets(body, shift, moved)?;
         } else if &kind == b"stco" || &kind == b"co64" {
             let wide = &kind == b"co64";
             let width = if wide { 8 } else { 4 };
@@ -66,11 +67,14 @@ fn shift_offsets(data: &mut [u8], shift: u64) -> io::Result<()> {
                 return Err(invalid("short stco"));
             }
             for entry in body[8..8 + count * width].chunks_exact_mut(width) {
+                let v = if wide { u64::from_be_bytes(entry.try_into().unwrap()) } else { u32::from_be_bytes(entry.try_into().unwrap()) as u64 };
+                if !moved.contains(&v) {
+                    continue;
+                }
+                let v = v.checked_add(shift).ok_or_else(|| invalid("bad chunk offset"))?;
                 if wide {
-                    let v = u64::from_be_bytes(entry.try_into().unwrap()) + shift;
                     entry.copy_from_slice(&v.to_be_bytes());
                 } else {
-                    let v = u32::from_be_bytes(entry.try_into().unwrap()) as u64 + shift;
                     let v = u32::try_from(v).map_err(|_| invalid("file too large to move its index"))?;
                     entry.copy_from_slice(&v.to_be_bytes());
                 }
@@ -106,10 +110,11 @@ pub fn faststart(path: &Path) -> io::Result<bool> {
     let mut index = vec![0u8; moov_len as usize];
     file.seek(SeekFrom::Start(moov_start))?;
     file.read_exact(&mut index)?;
-    // Everything from the first mdat on moves down by the moov's length.
-    shift_offsets(&mut index[8..], moov_len)?;
-
+    // Everything between the first mdat and the moov moves down by the moov's length. What comes
+    // after the moov (another mdat, say) stays where it is.
     let insert = boxes[mdat].1;
+    shift_offsets(&mut index[8..], moov_len, &(insert..moov_start))?;
+
     let end = file.metadata()?.len();
     let temporary = path.with_extension("faststart.tmp");
     let result = (|| {
@@ -121,11 +126,10 @@ pub fn faststart(path: &Path) -> io::Result<bool> {
         out.into_inner().map_err(|e| e.into_error())?.sync_all()
     })();
     drop(file);
-    if let Err(e) = result {
+    if let Err(e) = result.and_then(|()| std::fs::rename(&temporary, path)) {
         let _ = std::fs::remove_file(&temporary);
         return Err(e);
     }
-    std::fs::rename(&temporary, path)?;
     Ok(true)
 }
 
@@ -143,6 +147,69 @@ mod tests {
 
     fn boxes_of(name: &str, data: &[u8]) -> io::Result<Vec<([u8; 4], u64, u64)>> {
         top_level(&mut File::open(file_with(name, data))?)
+    }
+
+    use super::super::boxes::{bx, full, Put};
+
+    /// A moov with nothing in it but one chunk offset table.
+    fn index(wide: bool, offsets: &[u64]) -> Vec<u8> {
+        let mut out = Vec::new();
+        bx(&mut out, b"moov", |o| {
+            bx(o, b"trak", |o| {
+                bx(o, b"mdia", |o| {
+                    bx(o, b"minf", |o| {
+                        bx(o, b"stbl", |o| {
+                            full(o, if wide { b"co64" } else { b"stco" }, 0, 0, |o| {
+                                o.u32(offsets.len() as u32);
+                                for &at in offsets {
+                                    if wide {
+                                        o.u64(at);
+                                    } else {
+                                        o.u32(at as u32);
+                                    }
+                                }
+                            });
+                        });
+                    });
+                });
+            });
+        });
+        out
+    }
+
+    #[test]
+    fn media_after_the_index_keeps_its_place() {
+        for wide in [false, true] {
+            let length = index(wide, &[0, 0]).len() as u64;
+            let mut data = Vec::new();
+            bx(&mut data, b"ftyp", |o| o.zeros(8));
+            let first = data.len() as u64 + 8;
+            bx(&mut data, b"mdat", |o| o.extend_from_slice(b"AAAA"));
+            let second = data.len() as u64 + length + 8;
+            data.extend_from_slice(&index(wide, &[first, second]));
+            bx(&mut data, b"mdat", |o| o.extend_from_slice(b"BBBB"));
+            let path = file_with(if wide { "split-64.mp4" } else { "split-32.mp4" }, &data);
+            assert!(faststart(&path).unwrap());
+            let moved = std::fs::read(&path).unwrap();
+            assert_eq!(moved.len(), data.len());
+            let kinds: Vec<[u8; 4]> = top_level(&mut File::open(&path).unwrap()).unwrap().iter().map(|b| b.0).collect();
+            assert_eq!(kinds, [*b"ftyp", *b"moov", *b"mdat", *b"mdat"]);
+            let expect = index(wide, &[first + length, second]);
+            assert_eq!(&moved[16..16 + length as usize], expect);
+            assert_eq!(&moved[(first + length) as usize..][..4], b"AAAA");
+            assert_eq!(&moved[second as usize..][..4], b"BBBB");
+        }
+    }
+
+    #[test]
+    fn offsets_that_would_overflow_are_refused() {
+        let mut wide = index(true, &[u64::MAX - 1]);
+        assert!(shift_offsets(&mut wide[8..], 100, &(0..u64::MAX)).is_err());
+        let mut narrow = index(false, &[u32::MAX as u64]);
+        assert!(shift_offsets(&mut narrow[8..], 100, &(0..u64::MAX)).is_err());
+        // Outside what moves, it's left as it was.
+        assert!(shift_offsets(&mut wide[8..], 100, &(0..1000)).is_ok());
+        assert_eq!(wide, index(true, &[u64::MAX - 1]));
     }
 
     #[test]

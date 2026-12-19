@@ -222,19 +222,85 @@ function renderReplaySwitch() {
   el.title = `Turn instant replay ${on ? "off" : "on"}${key ? ` (${key})` : ""}`;
 }
 
-async function refresh() {
-  view = await invoke("view");
-  Cloud.follow(view.settings);
+let confirmed = null; // the settings as the app last gave them
+const unsaved = []; // changes it hasn't confirmed yet, oldest first
+let saving = Promise.resolve();
+let answered = 0; // saves it has answered
+let viewsAsked = 0; // refreshes, numbered
+let viewsShown = 0; // the newest one shown
+
+function withChanges(settings, changes) {
+  const next = structuredClone(settings);
+  for (const change of changes) change(next);
+  return next;
+}
+
+function adopt(next) {
+  view = next;
+  confirmed = next.settings;
+  view.settings = withChanges(confirmed, unsaved); // a change still waiting stays shown
+  Cloud.follow(confirmed);
   render();
 }
 
-async function save(change) {
-  const settings = structuredClone(view.settings);
-  change(settings);
-  view.settings = settings; // shown right away, confirmed by the reply
-  view = await invoke("save_settings", { settings });
-  Cloud.follow(view.settings);
-  render();
+async function refresh() {
+  const mine = ++viewsAsked;
+  for (;;) {
+    const before = answered;
+    const next = await invoke("view");
+    if (mine < viewsShown) return; // a newer one got here first
+    if (!unsaved.length && before === answered) {
+      viewsShown = mine;
+      return adopt(next);
+    }
+    await saving; // this may be from before a save, so ask again once they're all in
+  }
+}
+
+// Shown right away and sent in turn, each change on top of what the app last confirmed, so two made
+// quickly can't undo each other. `change` runs more than once: it can only depend on the settings.
+function save(change) {
+  unsaved.push(change);
+  view.settings = withChanges(view.settings, [change]);
+  const saved = saving.then(async () => {
+    let next;
+    try {
+      next = await invoke("save_settings", { settings: withChanges(confirmed, [change]) });
+    } catch (err) {
+      toast(String(err), true);
+      next = { ...view, settings: confirmed };
+    }
+    answered++;
+    unsaved.shift();
+    adopt(next);
+  });
+  saving = saved.catch(() => {}); // or one that goes wrong would stop all the ones after it
+  return saved;
+}
+
+// Whether the settings in `box` can be redrawn now. Not while someone's using them: that would close
+// an open list, retype a field or lose a click halfway. `draw` then runs once they're done.
+// `held` is for anything else that has to finish first.
+function settingsGuard(box, draw, held = () => false) {
+  let skipped = false;
+  let pressing = false;
+  const busy = () => pressing || held() || (box.contains(document.activeElement) && document.activeElement.matches("select, input[type=range], input.text"));
+  // After the event at hand, so the change or click that ended it counts first.
+  const flush = () => setTimeout(() => skipped && draw());
+  const released = () => {
+    pressing = false;
+    flush();
+  };
+  box.addEventListener("focusout", flush);
+  // A list keeps the focus once something's picked, and what's picked can change the rest.
+  box.addEventListener("change", (e) => e.target.matches("select") && e.target.blur());
+  // An open list can swallow the release, and has the focus anyway.
+  box.addEventListener("pointerdown", (e) => (pressing = !e.target.closest("select")));
+  for (const type of ["pointerup", "pointercancel", "blur"]) window.addEventListener(type, released);
+  return () => {
+    skipped = busy();
+    return !skipped;
+  };
 }
 
 document.addEventListener("change", (e) => {
@@ -256,8 +322,9 @@ document.addEventListener("input", (e) => {
 document.addEventListener("change", (e) => {
   const key = e.target.dataset.range;
   if (!key) return;
+  const value = Number(e.target.value);
   e.target.blur();
-  save((s) => (s[key] = Number(e.target.value)));
+  save((s) => (s[key] = value));
 });
 
 // ---------- shared links ----------
@@ -399,8 +466,12 @@ const Cloud = (() => {
   document.addEventListener("click", async (e) => {
     const copy = e.target.closest("[data-link-copy]");
     if (copy) {
-      await invoke("copy_text", { text: copy.dataset.linkCopy });
-      return toast("Link copied");
+      try {
+        await invoke("copy_text", { text: copy.dataset.linkCopy });
+        return toast("Link copied");
+      } catch (err) {
+        return toast(String(err), true);
+      }
     }
     const del = e.target.closest("[data-link-delete]");
     if (del) {
@@ -458,6 +529,8 @@ const Gallery = (() => {
   // an index would end up pointing at a neighbour.
   let currentPath = null;
   let making = false;
+  let asleep = false; // the window is hidden: no thumbnails
+  let drawn = ""; // the filter the list was last drawn with
   const unreadable = new Set(); // no point retrying these until the next run
 
   const shown = () => clips.filter((c) => (!game || c.game === game) && (kind === "all" || c.kind === kind || (kind === "starred" && c.starred)));
@@ -481,12 +554,14 @@ const Gallery = (() => {
   const customName = (c) => (AUTO_NAME.test(stem(c)) ? null : stem(c));
   const monitorOf = (c) => stem(c).match(AUTO_NAME)?.[2] || null;
 
-  const card = (c) => `<button class="tile" data-play="${esc(c.path)}" title="${esc(c.name)}">
-      <span class="thumb">${c.thumb ? `<img src="${esc(convertFileSrc(c.thumb))}" alt="" loading="lazy">` : ""}
+  const picture = (c) => `${c.thumb ? `<img src="${esc(convertFileSrc(c.thumb))}" alt="" loading="lazy">` : ""}
         ${c.seconds != null ? `<span class="length">${clock(c.seconds)}</span>` : ""}
         ${c.unfinished ? `<span class="kind unfinished" title="Never finished, probably cut off by a crash. Open it to repair.">Unfinished</span>` : c.kind === "recording" ? `<span class="kind">Recording</span>` : ""}
         ${c.starred ? `<span class="star-badge" title="Starred">${STAR}</span>` : ""}
-        ${linkBadge(c)}</span>
+        ${linkBadge(c)}`;
+
+  const card = (c) => `<button class="tile" data-play="${esc(c.path)}" title="${esc(c.name)}">
+      <span class="thumb">${picture(c)}</span>
       <span class="title">${esc(customName(c) || c.game)}</span>
       <span class="meta">${customName(c) ? `${esc(c.game)} · ` : ""}${monitorOf(c) ? `${esc(monitorOf(c))} · ` : ""}${when(c.modified)} · ${bytes(c.bytes)}</span>
     </button>`;
@@ -505,6 +580,10 @@ const Gallery = (() => {
       : kind === "starred" && !clips.some((c) => c.starred)
         ? "Nothing starred yet. Star a clip in the player to keep it handy here."
         : "Nothing here matches.";
+    // A redraw stays where it was scrolled to. A different filter starts at the top.
+    const filter = `${kind}\n${game}`;
+    const top = filter === drawn ? box.querySelector(".grid")?.scrollTop : 0;
+    drawn = filter;
     box.innerHTML = `<header class="top gallery-bar" data-tauri-drag-region>
         <h1 data-tauri-drag-region>Clips<span class="count">${clips.length || ""}</span></h1>
         <div class="sp" data-tauri-drag-region></div>
@@ -513,6 +592,13 @@ const Gallery = (() => {
         <div class="seg">${KINDS.map(([v, label]) => `<button data-kind="${v}" class="${v === kind ? "on" : ""}">${label}</button>`).join("")}</div>
       </header>
       <div class="grid">${list.length ? list.map(card).join("") : `<div class="empty">${empty}</div>`}</div>`;
+    if (top) box.querySelector(".grid").scrollTop = top;
+  }
+
+  // Only the one tile, since redrawing them all for each thumbnail would restart the others loading.
+  function renderThumb(clip) {
+    const tile = [...(box?.querySelectorAll(".tile") || [])].find((el) => el.dataset.play === clip.path);
+    if (tile) tile.querySelector(".thumb").innerHTML = picture(clip);
   }
 
   function once(video, event) {
@@ -562,16 +648,18 @@ const Gallery = (() => {
     }
   }
 
-  // One at a time, newest first, and never while something's playing.
+  // One at a time, newest first, and never while something's playing or the window is hidden.
   async function fillThumbs() {
     if (making) return;
     making = true;
     for (;;) {
       const next = clips.find((c) => !c.thumb && !unreadable.has(c.key));
-      if (!next || isOpen()) break;
+      if (!next || isOpen() || asleep) break;
       try {
-        Object.assign(next, await makeThumb(next));
-        renderList();
+        const made = await makeThumb(next);
+        if (!made.thumb) unreadable.add(next.key); // couldn't be kept, so don't go round again
+        const clip = clips.find((c) => c.key === next.key); // the list may have reloaded meanwhile
+        if (clip) renderThumb(Object.assign(clip, made));
       } catch {
         unreadable.add(next.key);
       }
@@ -587,7 +675,7 @@ const Gallery = (() => {
     fillThumbs();
   }
 
-  // After the list or the filter changes: the player keeps its clip, or closes if it's gone.
+  // After the list or the filter changes: the player keeps its clip, or closes if the file's gone.
   function resync() {
     if (!isOpen()) return;
     if (!playing()) return stop();
@@ -604,7 +692,8 @@ const Gallery = (() => {
 
   const player = () => $("player");
   const video = () => $("player-video");
-  const playing = () => (currentPath == null ? undefined : shown().find((c) => c.path === currentPath));
+  // Out of every clip, not just those the filter shows: unstarring one under Starred leaves it playing.
+  const playing = () => (currentPath == null ? undefined : clips.find((c) => c.path === currentPath));
   const index = () => shown().findIndex((c) => c.path === currentPath);
 
   function show(at, time) {
@@ -710,6 +799,12 @@ const Gallery = (() => {
   }
 
   function play(path, time) {
+    // A filter that leaves it out gives way.
+    if (!shown().some((c) => c.path === path) && clips.some((c) => c.path === path)) {
+      kind = "all";
+      game = "";
+      renderList();
+    }
     show(shown().findIndex((c) => c.path === path), time);
   }
 
@@ -754,6 +849,7 @@ const Gallery = (() => {
   function closeMenu() {
     const menu = $("player-menu");
     if (menu) menu.hidden = true;
+    deleteArmed = 0; // the question goes with it
   }
 
   function startRename() {
@@ -775,6 +871,8 @@ const Gallery = (() => {
   }
 
   function cancelRename() {
+    const input = $("player-rename");
+    if (input) input.dataset.done = "1"; // removing it fires blur, which would save the name
     renderBar();
   }
 
@@ -791,24 +889,26 @@ const Gallery = (() => {
     release();
     try {
       const path = await invoke("rename_clip", { path: clip.path, name });
-      currentPath = path; // so the reload below keeps the player on it
+      if (currentPath === clip.path) currentPath = path; // so the reload below keeps the player on it
       await load();
+      toast("Renamed");
+      if (currentPath !== path) return; // closed or moved on to another clip meanwhile
       play(path, at);
       if (paused) video().pause();
-      toast("Renamed");
     } catch (err) {
       toast(String(err), true);
-      play(clip.path, at);
+      if (currentPath === clip.path) play(clip.path, at);
     }
   }
 
   let deleteArmed = 0;
+  let removing = false;
 
   // Asks once by changing the button, so it works without a keyboard over a game too.
   async function remove() {
     const clip = playing();
     const button = $("player-delete");
-    if (!clip || !button) return;
+    if (!clip || !button || removing) return;
     if (Date.now() - deleteArmed > 4000) {
       deleteArmed = Date.now();
       button.textContent = "Move to Recycle Bin?";
@@ -816,25 +916,29 @@ const Gallery = (() => {
       return;
     }
     deleteArmed = 0;
-    // The next older one takes its place, or the newer one if it was the last.
+    removing = true;
+    // The next older one takes its place, or the newer one if it was the last. None does if the
+    // filter left this one out.
     const list = shown();
     const i = list.indexOf(clip);
-    const next = list[i + 1] || list[i - 1];
+    const next = i < 0 ? undefined : list[i + 1] || list[i - 1];
     release();
     try {
       await invoke("delete_clip", { path: clip.path });
       toast("Moved to the Recycle Bin");
-      if (!isOpen()) return load(); // a reload in the meantime already closed it
+      if (currentPath !== clip.path) return await load(); // closed or moved on to another clip meanwhile
       if (!next) {
         stop();
-        return load();
+        return await load();
       }
       currentPath = next.path;
       await load();
-      if (isOpen()) show(index());
+      if (currentPath === next.path) show(index());
     } catch (err) {
       toast(String(err), true);
-      play(clip.path);
+      if (currentPath === clip.path) play(clip.path);
+    } finally {
+      removing = false;
     }
   }
 
@@ -857,11 +961,11 @@ const Gallery = (() => {
     try {
       await invoke("repair_clip", { path: clip.path });
       await load();
-      play(clip.path, at);
+      if (currentPath === clip.path) play(clip.path, at); // unless it was closed or left meanwhile
       toast("Repaired. It can be trimmed and shared like any other recording now.");
     } catch (err) {
       toast(String(err), true);
-      play(clip.path, at);
+      if (currentPath === clip.path) play(clip.path, at);
     } finally {
       repairing = false;
       button.disabled = false;
@@ -888,18 +992,31 @@ const Gallery = (() => {
     return Math.abs(near - t) <= MARKER_PULL ? near : t;
   };
 
+  let opening = null; // { path, done } while a clip's keyframes are being read
+
+  // Asked again before it's up, the same opening answers both.
   async function openTrim() {
     const clip = playing();
     if (!clip) return;
     if (trim) return closeTrim();
     closeMenu();
+    if (opening?.path === clip.path) return opening.done;
+    const mine = (opening = { path: clip.path, done: loadTrim(clip) });
+    try {
+      await mine.done;
+    } finally {
+      if (opening === mine) opening = null;
+    }
+  }
+
+  async function loadTrim(clip) {
     let info;
     try {
       info = await invoke("clip_info", { path: clip.path });
     } catch (err) {
       return toast(String(err), true);
     }
-    if (playing()?.path !== clip.path) return;
+    if (trim || playing()?.path !== clip.path) return;
     const markers = info.markers || [];
     trim = { path: clip.path, keyframes: info.keyframes, markers, duration: info.duration, start: 0, end: info.duration, saving: false };
     const ticks = info.keyframes.length <= 400 ? info.keyframes.map((k) => `<i style="left:${(k / info.duration) * 100}%"></i>`).join("") : "";
@@ -934,6 +1051,7 @@ const Gallery = (() => {
   function closeTrim() {
     if (!trim) return;
     trim = null;
+    dragging = null;
     cancelAnimationFrame(frame);
     $("player-trim").hidden = true;
     $("player-trim").innerHTML = "";
@@ -1003,7 +1121,7 @@ const Gallery = (() => {
     e.preventDefault();
   });
   document.addEventListener("pointermove", (e) => dragging && trim && setEdge(dragging, timeAt(e)));
-  document.addEventListener("pointerup", () => (dragging = null));
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) document.addEventListener(type, () => (dragging = null));
   document.addEventListener("keydown", (e) => {
     const handle = e.target.closest?.(".trim-handle");
     const steps = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 };
@@ -1025,25 +1143,18 @@ const Gallery = (() => {
 
   async function saveTrim() {
     if (!trim || trim.saving) return;
-    trim.saving = true;
+    const mine = trim;
+    mine.saving = true;
     renderTrim();
-    const { path, start, end } = trim;
+    const { path, start, end } = mine;
     try {
       const made = await invoke("trim_clip", { path, start, end });
       await load();
-      // A new file sorts first, so "All" might not be where it shows; make sure it's in the list.
-      if (!shown().some((c) => c.path === made)) {
-        kind = "all";
-        game = "";
-        renderList();
-      }
-      play(made);
+      if (currentPath === path) play(made); // unless the player was closed or moved on meanwhile
       toast("Saved a trimmed copy. The original is unchanged.");
     } catch (err) {
-      if (trim) {
-        trim.saving = false;
-        renderTrim();
-      }
+      mine.saving = false;
+      if (trim === mine) renderTrim();
       toast(String(err), true);
     }
   }
@@ -1064,8 +1175,10 @@ const Gallery = (() => {
   }
 
   async function trimEdge(edge) {
+    const path = currentPath;
+    const at = video().currentTime; // when the key was pressed, not once the trim bar is up
     if (!trim) await openTrim();
-    if (trim) setEdge(edge, video().currentTime);
+    if (trim?.path === path) setEdge(edge, at);
   }
 
   function deleteKey() {
@@ -1098,6 +1211,7 @@ const Gallery = (() => {
     };
     if (!(key in actions)) return;
     e.preventDefault(); // or a focused button or the video's own controls act on it too
+    if (e.repeat && key === "Delete") return; // held down isn't pressed twice
     if (key !== "Delete") deleteArmed = 0;
     actions[key]();
   });
@@ -1183,5 +1297,8 @@ const Gallery = (() => {
     }
   });
 
-  return { mount, load, play, stop, isOpen, escape, makeThumb };
+  // While its window is hidden. Loading the list afterwards picks the thumbnails up again.
+  const sleep = (on) => (asleep = on);
+
+  return { mount, load, play, stop, sleep, isOpen, escape, makeThumb };
 })();

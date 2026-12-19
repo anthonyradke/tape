@@ -124,6 +124,11 @@ pub fn run(settings: &Settings, ctx: &VideoContext) -> Result<(), String> {
                         attempts = 0;
                     }
                     Err(e) => {
+                        // Capture can't open on a device lost to a GPU reset, however often it's
+                        // tried, and before the first image there's no encoding to fail and say so.
+                        if let Err(removed) = unsafe { gfx.device.GetDeviceRemovedReason() } {
+                            return Err(format!("the GPU was reset: {removed}"));
+                        }
                         log!("capture: {}", e.message());
                         let refused = matches!(e, CaptureError::Refused(_));
                         // Only refusals in a row count: the lock screen or a monitor that's off

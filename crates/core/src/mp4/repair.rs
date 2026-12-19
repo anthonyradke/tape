@@ -6,6 +6,10 @@
 //! two box headers that switch to it are rewritten in one write, so a power cut during the repair
 //! leaves either the old playable file or the finished one. The samples themselves never move.
 //!
+//! Nothing is cut off the file. What comes after the last fragment that reads (one cut short, or
+//! footage behind a damaged one) isn't in the index, but stays inside the `mdat` where a recovery
+//! tool can still get at it.
+//!
 //! Everything is read and checked before the first byte is written; a file that doesn't look like
 //! one of tape's unfinished recordings is left as it was.
 
@@ -190,6 +194,7 @@ fn read_header(moov: &[u8]) -> io::Result<(u32, Vec<Building>)> {
             has_stss: video,
             empty: 0,
             media_time: 0,
+            shown: None,
         };
         tracks.push(Building { id, track, chunks: Vec::new(), defaults, start: None, next_dts: 0 });
     }
@@ -306,8 +311,25 @@ fn read_fragment(moof: &[u8], moof_at: u64, data: (u64, u64), tracks: &[Building
 pub struct Repaired {
     /// Length of the finished file's video, in seconds.
     pub seconds: f64,
-    /// Bytes of a fragment that was cut short and had to go.
+    /// Bytes after the last fragment that could be read. They're still in the file, but not played.
     pub dropped: u64,
+}
+
+/// Where the box the scan stopped at keeps its size and what to write there for it to end at `len`,
+/// if it claims to go on past that, as the mdat of a fragment cut short does.
+fn cut_short(file: &mut File, boxes: &[Top], len: u64) -> io::Result<Option<(u64, Vec<u8>)>> {
+    let at = boxes.last().map_or(0, Top::end);
+    let left = len - at;
+    if left < 8 {
+        return Ok(None);
+    }
+    let head = read_at(file, at, left.min(16))?;
+    let size = be32(&head, 0)?;
+    Ok(if size == 1 && left >= 16 {
+        (be64(&head, 8)? > left).then(|| (at + 8, left.to_be_bytes().to_vec()))
+    } else {
+        (size as u64 > left).then(|| (at, (left as u32).to_be_bytes().to_vec()))
+    })
 }
 
 /// Finishes the unfinished recording at `path` in place. See the module comment.
@@ -339,8 +361,8 @@ fn repair_with(path: &Path, mut sync: impl FnMut(&mut File) -> io::Result<()>) -
     let moov = read_at(&mut file, moov_box.at, moov_box.size)?;
     let (timescale, mut tracks) = read_header(&moov)?;
 
-    // Each moof with the mdat after it. The first one that isn't whole, and anything after it (the
-    // index of a finish cut short, say), is dropped.
+    // Each moof with the mdat after it, up to the first one that isn't whole. That and anything after
+    // it (the index of a finish cut short, say) stays in the file but isn't played.
     let mut end = boxes[2].end();
     let mut i = 3;
     while i + 1 < boxes.len() && &boxes[i].kind == b"moof" && &boxes[i + 1].kind == b"mdat" {
@@ -403,25 +425,32 @@ fn repair_with(path: &Path, mut sync: impl FnMut(&mut File) -> io::Result<()>) -
     let wide = cuts.iter().flat_map(|c| &c.chunks).any(|c| c.0 > u32::MAX as u64);
     let index = new_moov(&movie, &cuts, wide, None)?;
 
-    // From here on the file changes, each step leaving one that plays: first the fragment that was
-    // cut short goes, then the index is added after the fragments, which players ignore until the
-    // headers point at it.
-    if end < len {
-        file.set_len(end)?;
+    // From here on the file changes, each step leaving one that plays. A box cut short is made to end
+    // where the file does first: the index after it would otherwise fill the part it's missing, and
+    // a power cut would leave what looks like a whole fragment with the index for its last frames.
+    if let Some((at, size)) = cut_short(&mut file, &boxes, len)? {
+        file.seek(SeekFrom::Start(at))?;
+        file.write_all(&size)?;
+        file.flush()?;
+        sync(&mut file)?;
     }
-    file.seek(SeekFrom::Start(end))?;
-    file.write_all(&index)?;
-    file.flush()?;
+    // Then the index goes on the end, which players ignore until the headers point at it.
+    file.seek(SeekFrom::Start(len))?;
+    if let Err(e) = file.write_all(&index).and_then(|()| file.flush()) {
+        // Most likely a full disk. Without this every try would leave another piece of index behind.
+        let _ = file.set_len(len);
+        return Err(e);
+    }
     sync(&mut file)?;
 
     // As in `Mp4Writer::finish_with`: the header moov becomes padding and the padding after it the
-    // header of one mdat over every fragment, in a single write.
+    // header of one mdat over everything up to the index, in a single write.
     let mut edit = Vec::with_capacity(moov_box.size as usize + 12);
     edit.extend_from_slice(b"free");
     edit.extend_from_slice(&movie.moov[8..]);
     edit.u32(1);
     edit.extend_from_slice(b"mdat");
-    edit.u64(end - boxes[2].at);
+    edit.u64(len - boxes[2].at);
     file.seek(SeekFrom::Start(moov_box.at + 4))?;
     file.write_all(&edit)?;
     file.flush()?;
@@ -506,16 +535,45 @@ mod tests {
     }
 
     #[test]
-    fn a_fragment_cut_short_is_dropped() {
+    fn a_fragment_cut_short_is_left_out_but_kept() {
         let path = crashed("cut.mp4", 70);
         let len = std::fs::metadata(&path).unwrap().len();
         let file = OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(len - 300).unwrap();
         drop(file);
+        let before = std::fs::read(&path).unwrap();
         let repaired = repair(&path).unwrap();
         assert!((repaired.seconds - 4.0).abs() < 1e-9, "{}", repaired.seconds);
         assert!(repaired.dropped > 0);
         assert_eq!(top(&path), ["ftyp", "free", "mdat", "moov"]);
+        // Every byte of the part that made it is still there, only not played.
+        let after = std::fs::read(&path).unwrap();
+        assert!(after.len() > before.len());
+        assert_eq!(after[before.len() - 4000..before.len()], before[before.len() - 4000..]);
+        assert!((crate::mp4::trim::info(&path).unwrap().duration - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn footage_after_a_damaged_fragment_stays_in_the_file() {
+        let path = crashed("damaged.mp4", 70);
+        let mut before = std::fs::read(&path).unwrap();
+        let boxes = scan(&mut File::open(&path).unwrap(), before.len() as u64, usize::MAX).unwrap();
+        assert_eq!(boxes.iter().filter(|b| &b.kind == b"moof").count(), 3);
+        // The second fragment's first track id, after the moof, mfhd and traf headers and tfhd's own.
+        let at = boxes[5].at as usize + 8 + 16 + 8 + 12;
+        assert_eq!(before[at..at + 4], [0, 0, 0, 1]);
+        before[at] = 0xff;
+        std::fs::write(&path, &before).unwrap();
+        let repaired = repair(&path).unwrap();
+        assert!((repaired.seconds - 2.0).abs() < 1e-9, "{}", repaired.seconds);
+        assert_eq!(repaired.dropped, before.len() as u64 - boxes[4].end());
+        assert_eq!(top(&path), ["ftyp", "free", "mdat", "moov"]);
+        // The second and third fragments, byte for byte.
+        let after = std::fs::read(&path).unwrap();
+        let kept = boxes[2].end() as usize..before.len();
+        assert_eq!(after[kept.clone()], before[kept]);
+        let info = crate::mp4::trim::info(&path).unwrap();
+        assert!((info.duration - 2.0).abs() < 1e-9, "{}", info.duration);
     }
 
     #[test]
@@ -544,12 +602,18 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(states.len(), 2);
-        // After the first sync the file is still unfinished (and repairable again), after the second it's done.
-        let first = dir().join("steps-0.mp4");
-        std::fs::write(&first, &states[0]).unwrap();
-        assert!(unfinished(&first));
-        assert!((repair(&first).unwrap().seconds - 4.0).abs() < 1e-9);
-        assert_eq!(std::fs::read(&first).unwrap(), std::fs::read(&path).unwrap());
+        assert_eq!(states.len(), 3);
+        assert_eq!(states[2], std::fs::read(&path).unwrap());
+        // After ending the cut off box and after adding the index the file is still unfinished, and
+        // repairing it again gives the same footage. After the last step it's done.
+        for (n, state) in states[..2].iter().enumerate() {
+            let step = dir().join(format!("steps-{n}.mp4"));
+            std::fs::write(&step, state).unwrap();
+            assert!(unfinished(&step));
+            assert!((repair(&step).unwrap().seconds - 4.0).abs() < 1e-9, "step {n}");
+            assert_eq!(top(&step), ["ftyp", "free", "mdat", "moov"]);
+            let (again, once) = (crate::mp4::trim::info(&step).unwrap(), crate::mp4::trim::info(&path).unwrap());
+            assert_eq!(again, once, "step {n}");
+        }
     }
 }

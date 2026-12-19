@@ -22,7 +22,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::commands;
 use crate::cue::{self, Cue};
-use crate::state::Shared;
+use crate::state::{JsonFile, Shared};
 use crate::supervisor;
 
 /// Waits before each retry of a part. Only failures that may pass are retried: no answer, or the
@@ -126,24 +126,19 @@ pub struct Shares {
     child: Mutex<Option<Child>>,
     /// Clip keys that changed since a link was made (a rename), old to new. The server keeps the
     /// key a link was made with, so its links are matched to clips through this.
-    moved: Mutex<HashMap<String, String>>,
-    moved_path: PathBuf,
+    moved: Mutex<JsonFile<HashMap<String, String>>>,
 }
 
 impl Shares {
     pub fn load(app: &AppHandle) -> Shares {
-        let moved_path = app.state::<Shared>().settings_path.with_file_name("links.json");
-        let moved = std::fs::read_to_string(&moved_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Shares { moved: Mutex::new(moved), moved_path, ..Shares::default() }
+        let moved = JsonFile::load(app.state::<Shared>().settings_path.with_file_name("links.json"));
+        Shares { moved: Mutex::new(moved), ..Shares::default() }
     }
+}
 
-    fn save_moved(&self, moved: &HashMap<String, String>) {
-        let Ok(text) = serde_json::to_string_pretty(moved) else { return };
-        let temporary = self.moved_path.with_extension("tmp");
-        if std::fs::write(&temporary, text).is_ok() {
-            let _ = std::fs::rename(&temporary, &self.moved_path);
-        }
-    }
+/// Where the smaller copies are made. Each is deleted once its share ends.
+pub(crate) fn copies_folder(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_cache_dir().map_err(|e| e.to_string())?.join("share"))
 }
 
 /// The clip key a link's source names, and the range after it, if any ("@1000-5000").
@@ -204,8 +199,8 @@ pub fn moved(app: &AppHandle, old: &str, new: &str) {
     let shares = app.state::<Shares>();
     {
         let mut moved = shares.moved.lock().unwrap();
-        moved.insert(old.to_string(), new.to_string());
-        shares.save_moved(&moved);
+        moved.value.insert(old.to_string(), new.to_string());
+        moved.save();
     }
     let usage = {
         let mut usage = shares.usage.lock().unwrap();
@@ -338,8 +333,8 @@ async fn fetch_usage(app: &AppHandle) -> Result<Usage, String> {
     let shares = app.state::<Shares>();
     {
         let mut moved = shares.moved.lock().unwrap();
-        if follow_moves(&mut usage, &mut moved) {
-            shares.save_moved(&moved);
+        if follow_moves(&mut usage, &mut moved.value) {
+            moved.save();
         }
     }
     *shares.usage.lock().unwrap() = Some(usage.clone());
@@ -449,13 +444,18 @@ async fn share(app: &AppHandle, path: &str, range: Option<(f64, f64)>, cancel: &
 
     // Shared before and still live: the same link again, no upload.
     let known = app.state::<Shares>().usage.lock().unwrap().clone();
-    let usage = match known {
+    let cached = known.is_some();
+    let mut usage = match known {
         Some(u) => u,
         None => cancel.until(fetch_usage(app)).await.ok_or(CANCELLED)??,
     };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     if let Some(link) = usage.clips.iter().find(|l| l.source == key && l.expires > now + 3_600_000) {
         return Ok(link.url.clone());
+    }
+    if cached && usage.used >= usage.cap {
+        // Those numbers can be days old, and links expire on their own.
+        usage = cancel.until(fetch_usage(app)).await.ok_or(CANCELLED)??;
     }
     if usage.used >= usage.cap {
         return Err("Cloud storage is full. Delete a shared link or wait for one to expire.".into());
@@ -465,7 +465,7 @@ async fn share(app: &AppHandle, path: &str, range: Option<(f64, f64)>, cancel: &
         return Err(CANCELLED.into());
     }
     set_job(app, job(path, "converting", 0.0));
-    let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("share");
+    let dir = copies_folder(app)?;
     let _ = std::fs::create_dir_all(&dir);
     let copy = dir.join(format!("{key}.mp4"));
     let converted = {
@@ -535,12 +535,16 @@ pub async fn share_clip(app: AppHandle, path: String, start: Option<f64>, end: O
     if busy {
         return Err("Another clip is still being shared. Wait for it to finish.".into());
     }
-    let result = share(&app, &path, range, &cancel).await;
+    let mut result = share(&app, &path, range, &cancel).await;
     *app.state::<Shares>().cancel.lock().unwrap() = None;
     match &result {
         Ok(url) => {
-            copy_to_clipboard(url);
+            // The link is there either way, but whoever asked was promised it on the clipboard.
+            let copied = copy_to_clipboard(url);
             set_job(&app, Job { url: Some(url.clone()), ..job(&path, "done", 1.0) });
+            if !copied {
+                result = Err(format!("The link is ready, but {NOT_COPIED} Use Copy link again: {url}"));
+            }
         }
         Err(e) => set_job(&app, Job { error: Some(e.clone()), ..job(&path, "failed", 0.0) }),
     }
@@ -674,13 +678,21 @@ pub fn forget(app: &AppHandle) {
 }
 
 #[tauri::command]
-pub fn copy_text(text: String) {
-    copy_to_clipboard(&text);
+pub fn copy_text(text: String) -> Result<(), String> {
+    if copy_to_clipboard(&text) {
+        Ok(())
+    } else {
+        Err(format!("Not copied: {NOT_COPIED} Try again."))
+    }
 }
 
-/// From Rust rather than the webview, which may not have focus when an upload finishes.
+const NOT_COPIED: &str = "another app is holding the clipboard.";
+
+/// From Rust rather than the webview, which may not have focus when an upload finishes. False if
+/// the text didn't get there.
 #[cfg(windows)]
-fn copy_to_clipboard(text: &str) {
+#[must_use]
+fn copy_to_clipboard(text: &str) -> bool {
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -689,8 +701,9 @@ fn copy_to_clipboard(text: &str) {
     unsafe {
         // Another app can hold the clipboard for a moment.
         if !(0..10).any(|_| OpenClipboard(None).is_ok() || { std::thread::sleep(Duration::from_millis(20)); false }) {
-            return;
+            return false;
         }
+        let mut copied = false;
         let _ = EmptyClipboard();
         if let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
             let target = GlobalLock(memory) as *mut u16;
@@ -698,19 +711,23 @@ fn copy_to_clipboard(text: &str) {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
                 let _ = GlobalUnlock(memory);
                 // The clipboard owns the memory once this succeeds.
-                if SetClipboardData(CF_UNICODETEXT, Some(HANDLE(memory.0))).is_err() {
-                    let _ = GlobalFree(Some(HGLOBAL(memory.0)));
-                }
+                copied = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(memory.0))).is_ok();
+            }
+            if !copied {
+                let _ = GlobalFree(Some(HGLOBAL(memory.0)));
             }
         }
         let _ = CloseClipboard();
+        copied
     }
 }
 
 #[cfg(not(windows))]
-fn copy_to_clipboard(text: &str) {
+#[must_use]
+fn copy_to_clipboard(text: &str) -> bool {
     // The Linux build is only for tests, which read the link from the job instead.
     let _ = text;
+    true
 }
 
 #[cfg(test)]

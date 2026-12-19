@@ -3,8 +3,9 @@
 # Takes the list in UNRELEASED.md as the release notes (the tag message, which CI publishes with the
 # installer and the in-app update shows), bumps the version, empties the list, commits, tags and
 # pushes. CI then builds and publishes the release.
-# Everything that can stop it is checked before a file changes, and a refused push takes the
-# commit and tag back, so a failed run leaves the checkout as it was.
+# Everything that can stop it is checked before a file changes, and anything that fails or stops it
+# after that, a refused push included, takes the changes, commit and tag back, so a failed run leaves
+# the checkout as it was.
 set -e
 cd "$(dirname "$0")/.."
 fail() {
@@ -21,8 +22,9 @@ notes=$(sed -n '/^- /,$p' UNRELEASED.md)
 # push a main that leaves the release behind.
 [ "$(git symbolic-ref -q --short HEAD)" = main ] || fail "releases are made from main, not $(git symbolic-ref -q --short HEAD || echo 'a detached HEAD')"
 [ -z "$(git status --porcelain)" ] || fail "commit or stash your changes first"
+start=$(git rev-parse HEAD)
 git fetch -q origin main
-[ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || fail "main isn't the same as origin/main: pull or push first"
+[ "$start" = "$(git rev-parse origin/main)" ] || fail "main isn't the same as origin/main: pull or push first"
 git rev-parse -q --verify "refs/tags/v$v" >/dev/null && fail "v$v already exists"
 [ -z "$(git ls-remote --tags origin "refs/tags/v$v")" ] || fail "v$v already exists on GitHub"
 printf '%s\n' "$notes" | grep -iq 'co-authored-by' && fail "UNRELEASED.md has a co-author line"
@@ -39,6 +41,31 @@ MINGW* | MSYS* | CYGWIN*) windows_check() { cargo check -q --target x86_64-pc-wi
 esac
 windows_check || fail "tape doesn't build for Windows, nothing was changed"
 
+# The checks take minutes, and what they checked is what gets released.
+[ -z "$(git status --porcelain)" ] && [ "$(git rev-parse HEAD)" = "$start" ] || fail "the checkout changed while it was being checked, nothing was released"
+
+files="UNRELEASED.md Cargo.lock app/src-tauri/Cargo.toml crates/engine/Cargo.toml app/src-tauri/tauri.conf.json"
+# --keep leaves work in other files alone, where --hard would throw it away.
+undo() {
+  code=$?
+  trap - EXIT
+  trap '' INT TERM HUP
+  # Only a tag on the release commit, which is this run's own.
+  if [ "$(git rev-parse HEAD)" != "$start" ] && [ "$(git rev-parse -q --verify "v$v^{commit}")" = "$(git rev-parse HEAD)" ]; then
+    git tag -d "v$v" >/dev/null || :
+  fi
+  if { [ "$(git rev-parse HEAD)" = "$start" ] || git reset -q --keep "$start"; } && git checkout -q "$start" -- $files; then
+    echo "The release didn't go through. Its changes, commit and tag were undone." >&2
+  else
+    echo "The release didn't go through, and undoing it failed: main was at $start before it." >&2
+  fi
+  exit "$code"
+}
+trap undo EXIT
+# sh only runs an EXIT trap on a signal that is turned into an exit.
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
 # perl rather than sed -i, whose options differ between GNU and macOS. No /g: only the package's own
 # version, the first one in each file.
 perl -0pi -e "s/^version = \"[^\"]*\"/version = \"$v\"/m" app/src-tauri/Cargo.toml crates/engine/Cargo.toml
@@ -46,21 +73,17 @@ perl -0pi -e "s/\"version\": \"[^\"]*\"/\"version\": \"$v\"/" app/src-tauri/taur
 cargo update -p tape -p tape-engine --offline -q
 perl -0pi -e 's/^- .*\z//ms' UNRELEASED.md
 
-start=$(git rev-parse HEAD)
-git add UNRELEASED.md Cargo.lock app/src-tauri/Cargo.toml crates/engine/Cargo.toml app/src-tauri/tauri.conf.json
+git add $files
 git commit -qm "release $v"
-printf '%s\n' "$notes" | git tag -a "v$v" -F -
+# Or git takes a line of the notes starting with # for a comment.
+printf '%s\n' "$notes" | git tag -a "v$v" --cleanup=whitespace -F -
 
-undo() {
-  git tag -d "v$v" >/dev/null
-  git reset -q --hard "$start"
-  fail "$1 The release commit and tag were undone; nothing was pushed."
-}
 # The project's rules for what reaches GitHub.
-[ -z "$(git log origin/main..HEAD --format=%B | grep -i 'co-authored-by')" ] || undo "A commit message has a co-author line."
-git log origin/main..HEAD --format='%ae%n%ce' | grep -qv '@users\.noreply\.github\.com$' && undo "A commit isn't authored with the GitHub noreply address."
+[ -z "$(git log origin/main..HEAD --format=%B | grep -i 'co-authored-by')" ] || fail "A commit message has a co-author line."
+git log origin/main..HEAD --format='%ae%n%ce' | grep -qv '@users\.noreply\.github\.com$' && fail "A commit isn't authored with the GitHub noreply address."
 
 # Both or neither, so a refused push can't leave a tag on GitHub for a commit main doesn't have.
-git push -q --atomic origin main "v$v" || undo "The push was refused."
+git push -q --atomic origin main "v$v" || fail "The push was refused."
+trap - EXIT INT TERM HUP
 echo "pushed v$v; CI is building the release:"
 printf '%s\n' "$notes"

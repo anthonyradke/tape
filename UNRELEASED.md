@@ -10,3 +10,9 @@
 - Stopping a long recording on a slow drive no longer gets the engine restarted as unresponsive, which lost the replay buffer and could leave the file unfinished.
 - The gallery waits until a stopped recording is fully saved before showing it, so repairing, renaming or deleting it can't happen mid-save.
 - When a recording splits into a new file (a monitor or GPU change), the "recording stopped" sound no longer plays while it carries on.
+- Starting a recording or saving a clip on a slow or spun-down drive no longer stalls capture or restarts the engine, and saved clips and recording fragments are synced to disk for power-loss safety.
+- Repairing a damaged recording no longer truncates footage past a damaged fragment, and trimming handles edit lists, large sample tables and ultra-wide shared copies safely.
+- Quitting or installing an update now waits for clips being saved and recordings being finished, and stale temporary files are cleaned up automatically.
+- Active recordings are matched case-insensitively on Windows so the gallery never treats a live recording as unfinished, and settings, stars and share links are backed up and retried instead of wiped on a brief read lock.
+- Fixed player and gallery bugs: holding Delete no longer wipes multiple clips, Esc cancels renaming instead of saving, async trim/rename/repair no longer reopen a closed player, rapid settings changes are queued, and Esc is released if the overlay window closes.
+- Hardened the share worker against post-commit retry failures, misconfigured quotas, orphaned multipart uploads and malformed requests.

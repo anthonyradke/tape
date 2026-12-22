@@ -334,6 +334,25 @@ fn main_video(movie: &Movie) -> io::Result<&Track> {
     movie.tracks.iter().find(|t| t.video && !t.samples.is_empty()).ok_or_else(|| invalid("no video in this file"))
 }
 
+/// Tape writes one video tick per capture interval. A player reporting the
+/// average sample rate of a replay can miss short bursts of full-rate motion.
+pub fn capture_fps(path: &Path) -> Option<u32> {
+    let mut file = File::open(path).ok()?;
+    let mut header = [0; 40];
+    file.read_exact(&mut header).ok()?;
+    let ours = [crate::packet::Codec::H264, crate::packet::Codec::Hevc, crate::packet::Codec::Av1].into_iter().any(|codec| {
+        let mut expected = Vec::new();
+        super::boxes::ftyp(&mut expected, codec);
+        expected == header
+    });
+    if !ours {
+        return None;
+    }
+    let movie = read_movie(&mut file).ok()?;
+    let fps = main_video(&movie).ok()?.timescale;
+    (15..=360).contains(&fps).then_some(fps)
+}
+
 /// What the player needs to place a cut.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Info {

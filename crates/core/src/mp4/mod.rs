@@ -14,3 +14,4 @@ pub mod codec;
 mod writer;
 
 pub use writer::{write_clip, Mp4Writer};
+pub(crate) use writer::write_clip_until;

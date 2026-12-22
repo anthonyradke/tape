@@ -96,6 +96,10 @@ flowchart LR
 Frames stay on the GPU from capture to encoder, so the only copy into system memory is the finished
 bitstream.
 
+Capture samples the screen at the selected frame rate. During replay, an unchanged picture stays on
+screen until the next update or keyframe. This gives replay clips variable frame timing while audio
+continues normally. Starting a recording switches the same encoder to writing every frame.
+
 ### Two processes
 
 The app is two processes. The tray and window run in one, and capture and encoding in a child process

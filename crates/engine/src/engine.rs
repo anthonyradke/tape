@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use tape_core::game::Tracker;
 use tape_core::ipc::{AudioSource, Command, Event, Monitor, MonitorReplay, QualityCounts, SavedKind, Status, VideoStatus};
-use tape_core::mp4::write_clip;
 use tape_core::naming::{self, ClipKind};
 use tape_core::record::Finished;
 use tape_core::settings::{Settings, NO_DEVICE};
@@ -722,7 +721,7 @@ fn write_file(path: &Path, clip: &tape_core::sink::Clip) -> Result<u64, String> 
     let write = || -> std::io::Result<u64> {
         let file = std::fs::File::create(&part)?;
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
-        let bytes = write_clip(&mut writer, &clip.tracks, &clip.packets)?;
+        let bytes = clip.write_to(&mut writer)?;
         writer.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         std::fs::rename(&part, path)?;
         Ok(bytes)

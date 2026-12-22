@@ -13,10 +13,18 @@ use crate::ring::Ring;
 pub struct Clip {
     pub tracks: Tracks,
     pub packets: Vec<Packet>,
+    /// Last video tick included, even when the picture hasn't changed for a while.
+    end_us: i64,
     /// Where the clip before it ended, put back by `Sink::clip_failed` if this one isn't saved.
     pub previous_cut: Option<i64>,
     /// Where this clip ends.
     pub cut: i64,
+}
+
+impl Clip {
+    pub fn write_to(&self, out: impl std::io::Write) -> std::io::Result<u64> {
+        crate::mp4::write_clip_until(out, &self.tracks, &self.packets, Some(self.end_us))
+    }
 }
 
 #[derive(Default)]
@@ -92,7 +100,7 @@ impl Sink {
         self.slow_disk.load(Ordering::Relaxed)
     }
 
-    /// Video frames accepted so far.
+    /// Video ticks covered so far, including repeats held in the replay buffer.
     pub fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
     }
@@ -122,6 +130,21 @@ impl Sink {
         // Video's next keyframe rebuilds the tracks with the new list.
         s.tracks = None;
         self.want_keyframe.store(true, Ordering::Relaxed);
+    }
+
+    /// Extend the last replay picture without another encoded sample. A recording
+    /// still gets every frame, including while waiting for its first keyframe.
+    pub fn hold_video(&self, pts: i64) -> bool {
+        let mut s = self.inner.lock().unwrap();
+        if !s.replay || s.active.is_some() || s.pending.is_some() || self.want_keyframe.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(tracks) = &s.tracks else { return false };
+        let us = crate::packet::to_micros(pts, tracks.video.fps);
+        s.newest_video_us = us;
+        s.ring.hold_video(us);
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     pub fn video(&self, format: &VideoFormat, pts: i64, key: bool, data: Vec<u8>) {
@@ -293,9 +316,9 @@ impl Sink {
     /// Fixes where a clip saved now ends: the newest frame. Clips start on keyframes, so this
     /// asks for one right after it, for the next clip to pick up from.
     pub fn clip_end(&self) -> i64 {
-        let end = self.inner.lock().unwrap().ring.newest_video_us();
+        let s = self.inner.lock().unwrap();
         self.want_keyframe.store(true, Ordering::Relaxed);
-        end
+        s.ring.newest_video_us()
     }
 
     /// Whether the sound for a clip ending at `end` is all in. Until then the clip would end in
@@ -317,7 +340,7 @@ impl Sink {
         let tracks = s.tracks.clone()?;
         let previous_cut = s.ring.cut_to(end);
         let cut = s.ring.cut_us().unwrap_or(end);
-        Some(Clip { tracks, packets, previous_cut, cut })
+        Some(Clip { tracks, packets, end_us: end, previous_cut, cut })
     }
 
     /// Puts the footage of a clip that wasn't saved back in reach of the next one, unless a later
@@ -440,6 +463,31 @@ mod tests {
     }
 
     #[test]
+    fn holding_a_still_image_advances_replay_until_the_next_keyframe_request() {
+        let sink = Sink::new(true, 10);
+        assert!(!sink.hold_video(0));
+        sink.video(&format(1), 0, true, vec![1]);
+        for pts in 1..20 {
+            assert!(sink.hold_video(pts));
+        }
+        assert_eq!(sink.frames(), 20);
+        assert_eq!(sink.replay_bytes(), 1);
+        assert_eq!(sink.clip_seconds(), 1.9);
+        let end = sink.clip_end();
+        assert_eq!(end, 1_900_000);
+        assert!(!sink.hold_video(20));
+        assert!(sink.take_keyframe_request());
+        sink.video(&format(1), 20, true, vec![2]);
+        assert!(sink.hold_video(39));
+        let first = sink.clip_until(10, end).unwrap();
+        assert_eq!(first.packets.len(), 1);
+        assert_eq!(first.packets[0].pts, 0);
+        let second = sink.clip(10).unwrap();
+        assert_eq!(second.packets.len(), 1);
+        assert_eq!(second.packets[0].pts, 20);
+    }
+
+    #[test]
     fn a_failed_clip_can_be_saved_again() {
         let sink = Sink::new(true, 10);
         sink.video(&format(1), 0, true, vec![1]);
@@ -471,15 +519,19 @@ mod tests {
     #[test]
     fn capture_keeps_running_while_a_recording_finishes() {
         let dir = std::env::temp_dir().join(format!("tape-sink-{}", std::process::id()));
-        let sink = Sink::new(false, 10);
-        sink.start_recording(dir.join("a.mp4"));
+        let sink = Sink::new(true, 10);
         sink.video(&format(1), 0, true, vec![0; 100]);
+        sink.start_recording(dir.join("a.mp4"));
+        assert!(sink.take_keyframe_request());
+        assert!(!sink.hold_video(1));
+        sink.video(&format(1), 1, true, vec![0; 100]);
         assert!(sink.is_recording());
+        assert!(!sink.hold_video(2));
         let finished = sink.stop_recording().unwrap();
         assert!(finished.error.is_none(), "{:?}", finished.error);
         // The lock is free: another frame goes straight in.
-        sink.video(&format(1), 1, false, vec![0; 100]);
-        assert_eq!(sink.frames(), 2);
+        assert!(sink.hold_video(2));
+        assert_eq!(sink.frames(), 3);
         let _ = std::fs::remove_dir_all(dir);
     }
 

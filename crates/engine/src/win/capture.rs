@@ -5,7 +5,6 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use tape_core::cursor;
 use windows::core::{IInspectable, Interface};
@@ -46,18 +45,16 @@ impl CaptureError {
 }
 
 pub trait Capture {
-    /// Waits up to `timeout_ms` for a new image. True if there is one.
-    fn next(&mut self, timeout_ms: u32) -> Result<bool, CaptureError>;
-    /// The current image, ready for conversion.
-    fn frame(&mut self) -> Option<ID3D11Texture2D>;
+    /// Sample once per output frame. None means the previous conversion still applies.
+    fn next(&mut self, timeout_ms: u32) -> Result<Option<ID3D11Texture2D>, CaptureError>;
     fn method(&self) -> &'static str;
-    /// How the desktop is turned from the image `frame` gives, which the converter undoes.
+    /// How the desktop is turned from the captured image, which the converter undoes.
     fn turn(&self) -> Turn {
         Turn::None
     }
 }
 
-/// The latest desktop image, in a texture we own so the source can be released right away.
+/// A reusable texture we can draw the cursor on and pass to the video processor.
 #[derive(Default)]
 struct Store {
     texture: Option<ID3D11Texture2D>,
@@ -65,7 +62,7 @@ struct Store {
 }
 
 impl Store {
-    fn copy(&mut self, gfx: &Gfx, source: &ID3D11Texture2D) -> Result<(), String> {
+    fn copy(&mut self, gfx: &Gfx, source: &ID3D11Texture2D) -> Result<ID3D11Texture2D, String> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { source.GetDesc(&mut desc) };
         let same = self.texture.is_some()
@@ -76,8 +73,9 @@ impl Store {
             self.desc = desc;
             self.texture = Some(gfx.create_texture(&target_desc(&desc))?);
         }
-        unsafe { gfx.context.CopyResource(self.texture.as_ref().unwrap(), source) };
-        Ok(())
+        let texture = self.texture.as_ref().unwrap();
+        unsafe { gfx.context.CopyResource(texture, source) };
+        Ok(texture.clone())
     }
 }
 
@@ -100,7 +98,7 @@ pub struct Duplication {
     gfx: Gfx,
     duplication: IDXGIOutputDuplication,
     store: Store,
-    composed: Store,
+    held: bool,
     overlay: Option<Overlay>,
     pointer_at: POINT,
     pointer_visible: bool,
@@ -150,13 +148,20 @@ impl Duplication {
             gfx: gfx.clone(),
             duplication,
             store: Store::default(),
-            composed: Store::default(),
+            held: false,
             overlay,
             pointer_at: POINT::default(),
             pointer_visible: false,
             shape: Vec::new(),
             turn,
         })
+    }
+
+    fn release(&mut self) -> windows::core::Result<()> {
+        if std::mem::take(&mut self.held) {
+            unsafe { self.duplication.ReleaseFrame()? };
+        }
+        Ok(())
     }
 
     fn read_pointer(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO) {
@@ -194,45 +199,44 @@ impl Duplication {
     }
 }
 
+impl Drop for Duplication {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
 impl Capture for Duplication {
-    fn next(&mut self, timeout_ms: u32) -> Result<bool, CaptureError> {
+    fn next(&mut self, timeout_ms: u32) -> Result<Option<ID3D11Texture2D>, CaptureError> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
+        // While we own the frame DXGI can track dirty regions without copying every
+        // refresh into the duplication surface. Release just before the next acquire.
+        let lost = |e| CaptureError::Transient(format!("Desktop Duplication lost: {e}"));
+        self.release().map_err(lost)?;
         match unsafe { self.duplication.AcquireNextFrame(timeout_ms, &mut info, &mut resource) } {
             Ok(()) => {}
-            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
-            Err(e) => return Err(CaptureError::Transient(format!("Desktop Duplication lost: {e}"))),
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+            Err(e) => return Err(lost(e)),
         }
-        self.read_pointer(&info);
-        let new_image = info.LastPresentTime != 0 || self.store.texture.is_none();
-        let copied = match (&resource, new_image) {
-            (Some(r), true) => r
-                .cast::<ID3D11Texture2D>()
-                .map_err(|e| e.to_string())
-                .and_then(|texture| self.store.copy(&self.gfx, &texture)),
-            _ => Ok(()),
-        };
-        // Hold the frame as briefly as possible: while it's held, the desktop can't update.
-        drop(resource);
-        let _ = unsafe { self.duplication.ReleaseFrame() };
-        copied.map_err(CaptureError::Transient)?;
-        Ok(new_image || info.LastMouseUpdateTime != 0)
-    }
-
-    fn frame(&mut self) -> Option<ID3D11Texture2D> {
-        let source = self.store.texture.clone()?;
-        let Some(overlay) = self.overlay.as_mut().filter(|o| o.has_shape() && self.pointer_visible) else {
-            return Some(source);
-        };
-        if self.composed.copy(&self.gfx, &source).is_err() {
-            return Some(source);
+        self.held = true;
+        let was_visible = self.pointer_visible;
+        if self.overlay.is_some() {
+            self.read_pointer(&info);
         }
-        let target = self.composed.texture.clone()?;
-        let size = (self.store.desc.Width, self.store.desc.Height);
-        match overlay.draw(&self.gfx, &target, self.pointer_at, size, self.turn) {
-            Ok(()) => Some(target),
-            Err(_) => Some(source),
+        let pointer_changed = info.LastMouseUpdateTime != 0 && (was_visible || self.pointer_visible);
+        if self.store.texture.is_some() && info.LastPresentTime == 0 && !pointer_changed {
+            return Ok(None);
         }
+        // Even a pointer-only update supplies the clean desktop. Copy it straight
+        // into the draw target so a moving or disappearing cursor leaves no trail.
+        let Some(resource) = resource else { return Ok(None) };
+        let source = resource.cast::<ID3D11Texture2D>().map_err(lost)?;
+        let target = self.store.copy(&self.gfx, &source).map_err(CaptureError::Transient)?;
+        if let Some(overlay) = self.overlay.as_mut().filter(|o| o.has_shape() && self.pointer_visible) {
+            let size = (self.store.desc.Width, self.store.desc.Height);
+            let _ = overlay.draw(&self.gfx, &target, self.pointer_at, size, self.turn);
+        }
+        Ok(Some(target))
     }
 
     fn method(&self) -> &'static str {
@@ -285,14 +289,16 @@ impl GraphicsCapture {
         Ok(GraphicsCapture { gfx: gfx.clone(), device, pool, session, size, closed, store: Store::default() })
     }
 
-    fn take(&mut self) -> Result<bool, String> {
+    fn take(&mut self) -> Result<Option<ID3D11Texture2D>, String> {
         // A free-threaded pool returns null rather than an error when no frame is waiting.
-        let Ok(frame) = self.pool.TryGetNextFrame() else { return Ok(false) };
+        let Ok(frame) = self.pool.TryGetNextFrame() else { return Ok(None) };
+        // The pool has two slots. If both are ready, only copy the newer one.
+        let frame = self.pool.TryGetNextFrame().unwrap_or(frame);
         let text = |e: windows::core::Error| e.to_string();
         let surface = frame.Surface().map_err(text)?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(text)?;
         let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(text)?;
-        self.store.copy(&self.gfx, &texture)?;
+        let target = self.store.copy(&self.gfx, &texture)?;
         let size = frame.ContentSize().map_err(text)?;
         if size.Width != self.size.Width || size.Height != self.size.Height {
             self.size = size;
@@ -300,7 +306,7 @@ impl GraphicsCapture {
                 .Recreate(&self.device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)
                 .map_err(text)?;
         }
-        Ok(true)
+        Ok(Some(target))
     }
 }
 
@@ -314,24 +320,11 @@ impl Drop for GraphicsCapture {
 }
 
 impl Capture for GraphicsCapture {
-    fn next(&mut self, timeout_ms: u32) -> Result<bool, CaptureError> {
-        let until = Instant::now() + Duration::from_millis(timeout_ms as u64);
-        loop {
-            if self.closed.load(Ordering::Relaxed) {
-                return Err(CaptureError::Transient("Windows Graphics Capture: monitor went away".into()));
-            }
-            if self.take().map_err(CaptureError::Transient)? {
-                return Ok(true);
-            }
-            if Instant::now() >= until {
-                return Ok(false);
-            }
-            std::thread::sleep(Duration::from_millis(1));
+    fn next(&mut self, _timeout_ms: u32) -> Result<Option<ID3D11Texture2D>, CaptureError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(CaptureError::Transient("Windows Graphics Capture: monitor went away".into()));
         }
-    }
-
-    fn frame(&mut self) -> Option<ID3D11Texture2D> {
-        self.store.texture.clone()
+        self.take().map_err(CaptureError::Transient)
     }
 
     fn method(&self) -> &'static str {

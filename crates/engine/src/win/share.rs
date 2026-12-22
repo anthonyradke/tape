@@ -145,7 +145,15 @@ fn convert(input: &Path, output: &Path, mode: Mode, range: Option<(f64, f64)>, p
         let native = reader.GetNativeMediaType(video_stream, 0).map_err(|e| format!("no video in the clip: {e}"))?;
         let size = native.GetUINT64(&MF_MT_FRAME_SIZE).map_err(text)?;
         let rate = native.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(pack(60, 1));
-        let target = share_size((size >> 32) as u32, size as u32, (rate >> 32) as u32, rate as u32);
+        let (mut num, mut den) = ((rate >> 32) as u32, rate as u32);
+        // The source reader resamples to the requested rate. The average of
+        // still and moving sections would discard motion in the shared copy.
+        if num < tape_core::share::MAX_FPS.saturating_mul(den) {
+            if let Some(fps) = tape_core::mp4::trim::capture_fps(input) {
+                (num, den) = (fps, 1);
+            }
+        }
+        let target = share_size((size >> 32) as u32, size as u32, num, den);
         let duration = reader
             .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
             .map(|v| v.Anonymous.Anonymous.Anonymous.uhVal as i64)

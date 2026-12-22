@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tape_core::audio::{peak, to_i16};
-use tape_core::mp4::write_clip;
 use tape_core::packet::{Codec, AAC_FRAME};
 use tape_core::settings::{CaptureMethod, Settings, FOLLOW_DEFAULT};
 use tape_core::sink::Sink;
@@ -92,12 +91,15 @@ fn check_capture(out: &mut String, output: &OutputInfo, graphics: bool) {
         let mut capture = opened.map_err(|e| e.message().to_string())?;
         let started = Instant::now();
         let mut frames = 0;
+        let mut latest = None;
         while started.elapsed() < Duration::from_secs(CAPTURE_SECONDS) {
-            if capture.next(20).map_err(|e| e.message().to_string())? {
+            if let Some(frame) = capture.next(4).map_err(|e| e.message().to_string())? {
                 frames += 1;
+                latest = Some(frame);
             }
+            std::thread::sleep(Duration::from_millis(16));
         }
-        let Some(frame) = capture.frame() else {
+        let Some(frame) = latest else {
             return Ok(format!("{frames} updates, no image (a static desktop may not produce one)"));
         };
         let raw = image_stats(&gfx, &frame)?;
@@ -200,7 +202,7 @@ fn check_encode(out: &mut String, settings: &Settings, codec: Codec, label: &str
     let method = stats.method.lock().unwrap().clone();
     let clip = sink.clip(30);
     let written = clip.as_ref().map(|c| {
-        std::fs::File::create(&file).and_then(|f| write_clip(std::io::BufWriter::new(f), &c.tracks, &c.packets))
+        std::fs::File::create(&file).and_then(|f| c.write_to(std::io::BufWriter::new(f)))
     });
     match written {
         Some(Ok(bytes)) => {

@@ -74,6 +74,13 @@ impl Ring {
         self.evict();
     }
 
+    /// Keep the last image on screen through this tick, including its sound.
+    pub(crate) fn hold_video(&mut self, us: i64) {
+        self.newest_video_us = us;
+        self.newest_us = self.newest_us.max(us);
+        self.evict();
+    }
+
     fn evict(&mut self) {
         let cutoff = self.newest_us - self.retain_us;
         while self.packets.front().is_some_and(|(us, _)| *us < cutoff) {

@@ -29,7 +29,7 @@ pub struct LoadResult {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Capture {
     pub name: String,
-    /// Frames captured and encoded per second.
+    /// Capture ticks per second, including repeats held in replay.
     pub fps: f64,
     pub dropped: u64,
     pub late: u64,

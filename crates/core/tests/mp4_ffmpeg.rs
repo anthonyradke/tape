@@ -388,6 +388,39 @@ fn audio_starting_late_stays_in_sync() {
 }
 
 #[test]
+fn replay_holds_still_images_through_the_save_tick_with_continuous_audio() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let (tracks, packets) = stream(Codec::H264, 1, 0);
+    let sink = tape_core::sink::Sink::new(true, 30);
+    sink.set_audio(tracks.audio.clone());
+    assert!(sink.take_keyframe_request());
+    for packet in packets {
+        if packet.track != 0 {
+            sink.audio(0, packet.pts, (*packet.data).clone());
+        } else if packet.key || packet.pts % (GOP as i64) < 5 {
+            // Motion for the first few ticks of each GOP, then a still picture.
+            sink.video(&tracks.video, packet.pts, packet.key, (*packet.data).clone());
+        } else {
+            assert!(sink.hold_video(packet.pts));
+        }
+    }
+    let clip = sink.clip(30).unwrap();
+    let path = tmp("held.mp4");
+    clip.write_to(BufWriter::new(File::create(&path).unwrap())).unwrap();
+    assert_eq!(tape_core::mp4::trim::capture_fps(&path), Some(FPS));
+    let info = probe(&path);
+    assert_eq!(frames_of(&info, "video"), [25]);
+    for track in info["streams"].as_array().unwrap() {
+        let duration: f64 = track["duration"].as_str().unwrap().parse().unwrap();
+        let tolerance = if track["codec_type"] == "video" { 0.001 } else { 0.022 };
+        assert!((duration - 5.0).abs() < tolerance, "{track}");
+    }
+    decode_clean(&path);
+}
+
+#[test]
 fn dropped_frames_keep_later_frames_on_time() {
     if !have_ffmpeg() {
         return;

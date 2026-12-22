@@ -18,7 +18,7 @@ use super::gfx::{Gfx, OutputInfo};
 use crate::log;
 
 /// How far apart keyframes are. A clip starts on one, so this bounds how much extra a clip holds.
-const KEYFRAME_SECONDS: u32 = 2;
+pub(super) const KEYFRAME_SECONDS: u32 = 2;
 const CHROMA_420: u32 = 1;
 /// In `NV_ENC_CONFIG` VUI terms: BT.709 primaries, transfer and matrix.
 const BT709: u32 = 1;
@@ -240,7 +240,9 @@ impl Encoder {
             rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
             rc.lookaheadDepth = 0;
             rc.set_enableLookahead(0);
-            rc.set_enableAQ(1);
+            // Spatial AQ adds a shader pass to every frame, even on the fast
+            // preset. Keep the selected NVENC preset without that extra GPU work.
+            rc.set_enableAQ(0);
 
             let idr = gop;
             match codec {

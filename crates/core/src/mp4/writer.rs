@@ -295,7 +295,11 @@ impl<W: Write + Seek> Mp4Writer<W> {
 }
 
 /// Writes a finished clip with `moov` first. `packets` must start on a video keyframe.
-pub fn write_clip<W: Write>(mut out: W, tracks: &Tracks, packets: &[Packet]) -> io::Result<u64> {
+pub fn write_clip<W: Write>(out: W, tracks: &Tracks, packets: &[Packet]) -> io::Result<u64> {
+    write_clip_until(out, tracks, packets, None)
+}
+
+pub(crate) fn write_clip_until<W: Write>(mut out: W, tracks: &Tracks, packets: &[Packet], end_us: Option<i64>) -> io::Result<u64> {
     let mut tables = tables(tracks);
     let mut by_track: Vec<Vec<&Packet>> = vec![Vec::new(); tables.len()];
     for p in packets {
@@ -347,6 +351,12 @@ pub fn write_clip<W: Write>(mut out: W, tracks: &Tracks, packets: &[Packet]) -> 
         for (n, p) in list.iter().enumerate() {
             let duration = match list.get(n + 1) {
                 Some(next) => (next.pts - p.pts).clamp(1, u32::MAX as i64) as u32,
+                // A replay can end mid-hold. The previous gap says nothing about
+                // this one. Undo the rounding down in to_micros and include the last tick.
+                None if i == 0 => end_us.map_or(last, |end| {
+                    let last_pts = from_micros(end + 1, tracks.video.fps);
+                    (last_pts + 1 - p.pts).clamp(1, u32::MAX as i64) as u32
+                }),
                 None => last,
             };
             last = duration;

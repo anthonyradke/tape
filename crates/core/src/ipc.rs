@@ -78,8 +78,8 @@ pub struct MonitorReplay {
     pub replay_seconds: f32,
     /// How long a clip saved from it now would be.
     pub clip_seconds: f32,
-    /// Totals since the engine started, for the performance test: frames encoded, frames capture
-    /// couldn't deliver in time, and frames that took longer than a frame's time.
+    /// Totals for the performance test. Frames counts capture ticks, including
+    /// unchanged images held in replay. Dropped and late count missed deadlines.
     pub frames: u64,
     pub dropped: u64,
     pub late: u64,

@@ -3,7 +3,6 @@
 
 use std::sync::atomic::Ordering;
 
-use tape_core::mp4::codec::parse_frame;
 use tape_core::packet::{from_micros, VideoFormat};
 use tape_core::settings::{CaptureMethod, Settings};
 use windows::core::PCWSTR;
@@ -231,13 +230,12 @@ pub fn run(settings: &Settings, ctx: &VideoContext) -> Result<(), String> {
             // NVENC counts submitted frames, so bound keyframe spacing on the
             // timeline too when replay holds a still picture across many ticks.
             force_key |= ctx.sink.take_keyframe_request() || pts >= key_due;
-            let data = if !updated && !force_key && !retuned && ctx.sink.hold_video(pts) {
-                Vec::new()
+            let frame = if !updated && !force_key && !retuned && ctx.sink.hold_video(pts) {
+                None
             } else {
-                encoder.encode(pts as u64, force_key)?
+                encoder.encode(settings.codec, pts as u64, force_key)?
             };
-            if !data.is_empty() {
-                let parsed = parse_frame(settings.codec, &data);
+            if let Some(parsed) = frame {
                 // Parameter sets are repeated on every keyframe and nowhere else, which makes them
                 // a test for keyframes that works the same for all three codecs.
                 let key = parsed.config.is_some();
@@ -252,7 +250,7 @@ pub fn run(settings: &Settings, ctx: &VideoContext) -> Result<(), String> {
                     // (a higher level, say) can't share a track with the old ones, so the sink
                     // takes them as a new format.
                     retuned = false;
-                    let config = parsed.config.clone().unwrap_or_default();
+                    let config = parsed.config.unwrap_or_default();
                     if config != format.config {
                         log!("video: parameter sets changed with the bitrate");
                         format.config = config;

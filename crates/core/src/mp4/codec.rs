@@ -18,29 +18,22 @@ pub fn parse_frame(codec: Codec, data: &[u8]) -> Parsed {
 
 /// NAL units of an Annex B stream, without start codes.
 pub fn nal_units(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0;
-    while i + 3 <= data.len() {
-        if data[i + 2] > 1 {
-            i += 3;
-        } else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            starts.push(i + 3);
-            i += 3;
-        } else {
-            i += 1;
+    annex_b(data).collect()
+}
+
+/// Stream NALs straight into the sample. The next start code (or EOF) ends the current NAL.
+fn annex_b(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    const START: &[u8] = &[0, 0, 1];
+    let mut previous = None;
+    memchr::memmem::find_iter(data, START).chain([data.len()]).filter_map(move |end| {
+        let start = previous.replace(end)? + START.len();
+        let mut nal = &data[start..end];
+        // This also removes the extra zero of a four-byte start code.
+        while let Some(trimmed) = nal.strip_suffix(&[0]) {
+            nal = trimmed;
         }
-    }
-    let mut out = Vec::with_capacity(starts.len());
-    for (n, &s) in starts.iter().enumerate() {
-        let mut end = starts.get(n + 1).map_or(data.len(), |&next| next - 3);
-        while end > s && data[end - 1] == 0 {
-            end -= 1;
-        }
-        if end > s {
-            out.push(&data[s..end]);
-        }
-    }
-    out
+        (!nal.is_empty()).then_some(nal)
+    })
 }
 
 fn push_nal(sample: &mut Vec<u8>, nal: &[u8]) {
@@ -51,7 +44,7 @@ fn push_nal(sample: &mut Vec<u8>, nal: &[u8]) {
 fn parse_h264(data: &[u8]) -> Parsed {
     let mut sample = Vec::with_capacity(data.len() + 16);
     let (mut sps, mut pps) = (None, None);
-    for nal in nal_units(data) {
+    for nal in annex_b(data) {
         match nal[0] & 0x1f {
             7 => sps = Some(nal),
             8 => pps = Some(nal),
@@ -83,7 +76,7 @@ fn avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
 fn parse_hevc(data: &[u8]) -> Parsed {
     let mut sample = Vec::with_capacity(data.len() + 16);
     let (mut vps, mut sps, mut pps) = (None, None, None);
-    for nal in nal_units(data) {
+    for nal in annex_b(data) {
         match (nal[0] >> 1) & 0x3f {
             32 => vps = Some(nal),
             33 => sps = Some(nal),
@@ -159,7 +152,7 @@ fn hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
     let nesting = b.bit()?;
     // general_profile_tier_level is 12 bytes and starts byte aligned here.
     let ptl_at = b.pos / 8;
-    let ptl = b.data.get(ptl_at..ptl_at + 12)?.to_vec();
+    let ptl = b.data.get(ptl_at..ptl_at + 12)?;
     b.skip(96);
     let mut present = Vec::new();
     for _ in 0..sub_layers {
@@ -187,7 +180,7 @@ fn hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
     let depth_chroma = b.ue()?;
 
     let mut c = vec![1];
-    c.extend_from_slice(&ptl);
+    c.extend_from_slice(ptl);
     c.extend_from_slice(&[0xf0, 0x00, 0xfc]);
     c.push(0xfc | chroma as u8);
     c.push(0xf8 | depth_luma as u8);
@@ -328,17 +321,34 @@ mod tests {
     }
 
     #[test]
-    fn strips_parameter_sets_and_builds_avcc() {
+    fn skips_empty_nals_and_padding_but_keeps_emulation_prevention_bytes() {
         let data = [
+            0x55, 0, 0, 1, 0, 0, 0, 0, 1, // leading junk and empty NAL
+            0x41, 0, 0, 3, 1, 0x80, 0, 0, 0, 0, 1,
+            0x06, 0x11, 0, 0, 1, 0, 0, 0, // empty NAL and padding at EOF
+        ];
+        assert_eq!(nal_units(&data), [&[0x41, 0, 0, 3, 1, 0x80][..], &[0x06, 0x11][..]]);
+        let parsed = parse_frame(Codec::H264, &data);
+        assert_eq!(parsed.sample, [0, 0, 0, 6, 0x41, 0, 0, 3, 1, 0x80, 0, 0, 0, 2, 0x06, 0x11]);
+        assert!(parsed.config.is_none());
+        assert!(nal_units(&[1, 2, 3, 0, 0, 3, 1]).is_empty());
+    }
+
+    #[test]
+    fn strips_parameter_sets_and_builds_avcc() {
+        let mut data = [
             0, 0, 1, 9, 0x10, // AUD
             0, 0, 1, 0x67, 100, 0, 40, 0xac, // SPS
             0, 0, 1, 0x68, 0xee, // PPS
             0, 0, 1, 0x65, 0x88, 0x84, // IDR
         ];
         let p = parse_frame(Codec::H264, &data);
+        data.fill(0);
         assert_eq!(p.sample, [0, 0, 0, 3, 0x65, 0x88, 0x84]);
-        let c = p.config.unwrap();
-        assert_eq!(&c[..6], &[1, 100, 0, 40, 0xff, 0xe1]);
+        assert_eq!(p.config.unwrap(), [
+            1, 100, 0, 40, 0xff, 0xe1, 0, 5, 0x67, 100, 0, 40, 0xac, 1, 0, 2, 0x68, 0xee,
+            0xfd, 0xf8, 0xf8, 0,
+        ]);
     }
 
     #[test]
@@ -346,6 +356,27 @@ mod tests {
         let p = parse_frame(Codec::H264, &[0, 0, 1, 0x41, 0x9a]);
         assert!(p.config.is_none());
         assert_eq!(p.sample, [0, 0, 0, 2, 0x41, 0x9a]);
+    }
+
+    #[test]
+    fn hevc_owns_the_sample_and_config_after_the_input_is_reused() {
+        let mut data = [
+            0, 0, 0, 1, 0x46, 1, 0x50, // AUD
+            0, 0, 0, 1, 0x40, 1, 0xaa, // VPS
+            0, 0, 1, 0x42, 1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0xa4, 0x98, // SPS
+            0, 0, 1, 0x44, 1, 0xcc, // PPS
+            0, 0, 1, 0x4e, 1, 0x80, // SEI
+            0, 0, 0, 1, 0x26, 1, 0x81, 0, 0, // IDR with padding
+        ];
+        let parsed = parse_frame(Codec::Hevc, &data);
+        data.fill(0);
+        assert_eq!(parsed.sample, [0, 0, 0, 3, 0x4e, 1, 0x80, 0, 0, 0, 3, 0x26, 1, 0x81]);
+        assert_eq!(parsed.config.unwrap(), [
+            1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 0x0f, 3,
+            0xa0, 0, 1, 0, 3, 0x40, 1, 0xaa,
+            0xa1, 0, 1, 0, 17, 0x42, 1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0xa4, 0x98,
+            0xa2, 0, 1, 0, 3, 0x44, 1, 0xcc,
+        ]);
     }
 
     #[test]
@@ -357,6 +388,19 @@ mod tests {
     fn drops_av1_temporal_delimiter() {
         let data = [0x12, 0, 0x32, 2, 0xaa, 0xbb]; // TD, then a frame OBU
         assert_eq!(parse_frame(Codec::Av1, &data).sample, [0x32, 2, 0xaa, 0xbb]);
+    }
+
+    #[test]
+    fn av1_keeps_complete_obus_and_owns_the_sequence_header() {
+        let mut data = [
+            0x12, 0, 0x0a, 2, 0x1a, 0, // temporal delimiter and reduced sequence header
+            0x36, 0, 2, 0xaa, 0xbb, // frame with an extension byte
+            0x12, 0, 0x32, 3, 0xcc, // delimiter and a truncated frame
+        ];
+        let parsed = parse_frame(Codec::Av1, &data);
+        data.fill(0);
+        assert_eq!(parsed.sample, [0x0a, 2, 0x1a, 0, 0x36, 0, 2, 0xaa, 0xbb]);
+        assert_eq!(parsed.config.unwrap(), [0x81, 8, 0x0c, 0, 0x0a, 2, 0x1a, 0]);
     }
 
     /// Packs "0101 1..." (spaces ignored) into bytes, padding the last with zeros.

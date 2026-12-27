@@ -19,7 +19,8 @@ const GOP: usize = 60;
 const AUDIO_ASC: [u8; 2] = [0x11, 0x90];
 
 fn have_ffmpeg() -> bool {
-    Command::new("ffmpeg").arg("-version").output().is_ok()
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    *INSTALLED.get_or_init(|| Command::new("ffmpeg").arg("-version").output().is_ok())
 }
 
 /// This run's folder under Cargo's scratch folder for integration tests (on disk, unlike a
@@ -65,16 +66,16 @@ fn ffmpeg(args: &[&str]) {
 }
 
 /// One encoded frame per entry, as the encoder would hand it over.
-fn encode(codec: Codec) -> Vec<Vec<u8>> {
-    let gop = GOP.to_string();
-    let frames = FRAMES.to_string();
-    let source = format!("testsrc2=size=640x360:rate={FPS}");
-    let common = ["-f", "lavfi", "-i", &source, "-frames:v", &frames, "-pix_fmt", "yuv420p", "-g", &gop];
+fn encode(codec: Codec, size: &str, frames: usize, gop: usize, options: &[&str]) -> Vec<Vec<u8>> {
+    let gop = gop.to_string();
+    let frames = frames.to_string();
+    let source = format!("testsrc2=size={size}:rate={FPS}");
+    let mut a = vec!["-f", "lavfi", "-i", &source, "-frames:v", &frames, "-pix_fmt", "yuv420p", "-g", &gop];
+    a.extend_from_slice(options);
     match codec {
         Codec::H264 => {
             let path = scratch("h264");
             let p = path.to_str().unwrap();
-            let mut a = common.to_vec();
             a.extend(["-c:v", "libx264", "-bf", "0", "-preset", "veryfast", "-bsf:v", "h264_metadata=aud=insert", "-f", "h264", p]);
             ffmpeg(&a);
             split_annexb(&fs::read(&path).unwrap(), |nal| nal[0] & 0x1f == 9)
@@ -82,19 +83,63 @@ fn encode(codec: Codec) -> Vec<Vec<u8>> {
         Codec::Hevc => {
             let path = scratch("hevc");
             let p = path.to_str().unwrap();
-            let mut a = common.to_vec();
-            a.extend(["-c:v", "libx265", "-x265-params", "bframes=0:log-level=error:keyint=60:min-keyint=60:repeat-headers=1", "-bsf:v", "hevc_metadata=aud=insert", "-f", "hevc", p]);
+            let params = format!("bframes=0:log-level=error:keyint={gop}:min-keyint={gop}:repeat-headers=1");
+            a.extend(["-c:v", "libx265", "-x265-params", &params, "-bsf:v", "hevc_metadata=aud=insert", "-f", "hevc", p]);
             ffmpeg(&a);
             split_annexb(&fs::read(&path).unwrap(), |nal| (nal[0] >> 1) & 0x3f == 35)
         }
         Codec::Av1 => {
             let path = scratch("ivf");
             let p = path.to_str().unwrap();
-            let mut a = common.to_vec();
-            a.extend(["-c:v", "libsvtav1", "-preset", "10", "-svtav1-params", "lookahead=0:tune=0:pred-struct=1:keyint=60:irefresh-type=2", "-f", "ivf", p]);
+            let params = format!("lookahead=0:tune=0:pred-struct=1:keyint={gop}:irefresh-type=2");
+            a.extend(["-c:v", "libsvtav1", "-preset", "10", "-svtav1-params", &params, "-f", "ivf", p]);
             ffmpeg(&a);
             split_ivf(&fs::read(&path).unwrap())
         }
+    }
+}
+
+/// Run with `cargo test -p tape-core --release --test mp4_ffmpeg frame_cost -- --ignored --nocapture`.
+/// Time ready bitstream to shared MP4 sample, with and without staging the bitstream in a Vec.
+/// Keep a GOP of output live so consecutive samples don't just recycle one hot allocation.
+#[test]
+#[ignore = "microbenchmark using ffmpeg"]
+fn frame_cost() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const N: usize = 2 * FPS as usize;
+    const PASSES: usize = 10;
+    for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+        // Low-delay SVT-AV1 requires constant bitrate when a target rate is set.
+        let rate = ["-b:v", "50M", "-minrate", "50M", "-maxrate", "50M", "-bufsize", "50M", "-threads", "2"];
+        let frames = encode(codec, "1920x1080", N, N, &rate);
+        assert_eq!(frames.len(), N);
+        let bytes = frames.iter().map(Vec::len).sum::<usize>() / N;
+        let mut samples = vec![None; N];
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..10 {
+            for staging in [round % 2 == 0, round % 2 != 0] {
+                let start = Instant::now();
+                for _ in 0..PASSES {
+                    for (frame, slot) in frames.iter().zip(&mut samples) {
+                        let copy = staging.then(|| black_box(frame.clone()));
+                        let data = copy.as_ref().unwrap_or(frame);
+                        let parsed = black_box(parse_frame(codec, black_box(data)));
+                        *slot = Some(Arc::new(parsed.sample));
+                    }
+                    black_box(&samples);
+                }
+                if round != 0 {
+                    times[staging as usize].push(start.elapsed().as_secs_f64() * 1e6 / (N * PASSES) as f64);
+                }
+            }
+        }
+        let [direct, staged] = times.map(|mut t| {
+            t.sort_by(f64::total_cmp);
+            t[t.len() / 2]
+        });
+        eprintln!("{codec:?} ({bytes} B/frame) median {staged:.2} us staged, {direct:.2} us direct");
     }
 }
 
@@ -139,7 +184,7 @@ fn aac_frames() -> Vec<Vec<u8>> {
 /// Stream like the engine's: `base_*` shift everything along the timeline as a long-running
 /// engine would, and audio starts `audio_lag` samples after the first frame.
 fn stream(codec: Codec, audio_tracks: usize, audio_lag: i64) -> (Tracks, Vec<Packet>) {
-    let frames = encode(codec);
+    let frames = encode(codec, "640x360", FRAMES, GOP, &[]);
     assert_eq!(frames.len(), FRAMES);
     let aac = aac_frames();
     const BASE_SECONDS: i64 = 1000;
@@ -418,6 +463,21 @@ fn replay_holds_still_images_through_the_save_tick_with_continuous_audio() {
         assert!((duration - 5.0).abs() < tolerance, "{track}");
     }
     decode_clean(&path);
+
+    // The cut ends in a still section. Keep that entire hold, the audio under it, and
+    // the original capture clock for sharing the trimmed replay.
+    let cut = tmp("held-trimmed.mp4");
+    let (begin, end) = tape_core::mp4::trim::trim(&path, &cut, 1.25, 3.3).unwrap();
+    assert_eq!(begin, 1.0);
+    assert!((end - 4.0).abs() < 0.001);
+    assert_eq!(tape_core::mp4::trim::capture_fps(&cut), Some(FPS));
+    let timing = tape_core::mp4::trim::info(&cut).unwrap();
+    assert_eq!(timing.keyframes, [0.0, 1.0, 2.0]);
+    assert!((timing.duration - 3.0).abs() < 0.001);
+    decode_clean(&cut);
+    assert_eq!(stream_hashes(&cut, 0), stream_hashes(&path, 0)[5..20]);
+    let audio = probe(&cut)["streams"][1]["duration"].as_str().unwrap().parse::<f64>().unwrap();
+    assert!((audio - 3.0).abs() < 0.022, "audio duration {audio}");
 }
 
 #[test]

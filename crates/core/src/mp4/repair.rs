@@ -19,7 +19,7 @@ use std::path::Path;
 
 use super::boxes::Put;
 use super::faststart::MAX_MOOV;
-use super::trim::{be32, be64, children, find, full_body, invalid, new_moov, Cut, Movie, Sample, Track};
+use super::trim::{be32, be64, children, find, full_body, invalid, new_moov, Cut, Sample, Track, MAX_SAMPLES};
 
 /// Size of the padding `Mp4Writer` leaves after the header moov, which becomes the mdat header.
 const PADDING: u64 = 16;
@@ -216,6 +216,7 @@ struct Run {
 fn read_fragment(moof: &[u8], moof_at: u64, data: (u64, u64), tracks: &[Building]) -> io::Result<Vec<Run>> {
     let kids = children(&moof[8..])?;
     let mut runs = Vec::new();
+    let mut counts: Vec<_> = tracks.iter().map(|t| t.track.samples.len()).collect();
     // Where a traf's data starts when it says nothing: after the previous traf's (8.8.7.1).
     let mut previous_end = moof_at;
     for traf in kids.iter().filter(|c| &c.kind == b"traf") {
@@ -249,7 +250,8 @@ fn read_fragment(moof: &[u8], moof_at: u64, data: (u64, u64), tracks: &[Building
         let tfdt = match find(&inner, b"tfdt") {
             Some(c) => {
                 let (version, b) = full_body(c)?;
-                Some(if version == 1 { be64(b, 0)? as i64 } else { be32(b, 0)? as i64 })
+                let time = if version == 1 { be64(b, 0)? } else { be32(b, 0)? as u64 };
+                Some(i64::try_from(time).map_err(|_| invalid("bad fragment timestamp"))?)
             }
             None => None,
         };
@@ -272,10 +274,12 @@ fn read_fragment(moof: &[u8], moof_at: u64, data: (u64, u64), tracks: &[Building
                 None
             };
             let fields = [TR_DURATION, TR_SIZE, TR_FLAGS, TR_CTS].iter().filter(|&&f| flags & f != 0).count();
-            // A count the box can't hold, or more samples than the mdat has bytes, is damage.
-            if count as u64 > data.1 - data.0 + 1 || (fields > 0 && b.len() < at + count * fields * 4) {
+            // With defaults there may be no per-sample fields at all. Bound even those counts
+            // before expanding a run, including multiple runs for the same track.
+            if count > MAX_SAMPLES - counts[track] || count as u64 > data.1 - data.0 + 1 || b.len() < at + count * fields * 4 {
                 return Err(invalid("damaged fragment"));
             }
+            counts[track] += count;
             if flags & TR_CTS != 0 {
                 run.ctts_version = Some(run.ctts_version.unwrap_or(0).max(version));
             }
@@ -382,7 +386,8 @@ fn repair_with(path: &Path, mut sync: impl FnMut(&mut File) -> io::Result<()>) -
                 } else if tfdt > t.next_dts {
                     // A gap between fragments: the sample before it lasts until the next one.
                     if let Some(last) = t.track.samples.last_mut() {
-                        last.duration = last.duration.saturating_add((tfdt - t.next_dts).min(u32::MAX as i64) as u32);
+                        let gap = u32::try_from(tfdt - t.next_dts).map_err(|_| invalid("fragment gap too long"))?;
+                        last.duration = last.duration.checked_add(gap).ok_or_else(|| invalid("fragment gap too long"))?;
                     }
                     t.next_dts = tfdt;
                 }
@@ -393,7 +398,7 @@ fn repair_with(path: &Path, mut sync: impl FnMut(&mut File) -> io::Result<()>) -
             }
             for mut s in run.samples {
                 s.dts = t.next_dts;
-                t.next_dts += s.duration as i64;
+                t.next_dts = t.next_dts.checked_add(s.duration as i64).ok_or_else(|| invalid("bad fragment timestamp"))?;
                 t.track.samples.push(s);
             }
             t.chunks.extend(run.chunks);
@@ -407,24 +412,24 @@ fn repair_with(path: &Path, mut sync: impl FnMut(&mut File) -> io::Result<()>) -
     }
     let seconds = video.track.samples.iter().map(|s| s.duration as f64).sum::<f64>() / video.track.timescale as f64;
 
-    let movie = Movie { chapter_tracks: Vec::new(), ftyp: None, moov, timescale, tracks: Vec::new() };
     let cuts: Vec<Cut> = tracks
         .iter()
         .enumerate()
         .filter(|(_, t)| !t.track.samples.is_empty())
-        .map(|(index, t)| Cut {
+        .map(|(index, t)| Ok(Cut {
             track: &t.track,
             index,
             samples: &t.track.samples,
             // A track that started after the video, as audio does, waits that long in silence.
-            empty: (t.start.unwrap_or(0).max(0) as u128 * timescale as u128 / t.track.timescale as u128) as u64,
-            media_time: t.track.samples[0].cts as i64,
+            empty: u64::try_from(t.start.unwrap_or(0) as u128 * timescale as u128 / t.track.timescale as u128)
+                .map_err(|_| invalid("bad track start"))?,
+            media_time: t.track.offset(&t.track.samples[0]),
             limit: u64::MAX,
             chunks: t.chunks.clone(),
-        })
-        .collect();
+        }))
+        .collect::<io::Result<_>>()?;
     let wide = cuts.iter().flat_map(|c| &c.chunks).any(|c| c.0 > u32::MAX as u64);
-    let index = new_moov(&movie, &cuts, wide, None)?;
+    let index = new_moov(&moov, timescale, &cuts, wide, None)?;
 
     // From here on the file changes, each step leaving one that plays. A box cut short is made to end
     // where the file does first: the index after it would otherwise fill the part it's missing, and
@@ -448,7 +453,7 @@ fn repair_with(path: &Path, mut sync: impl FnMut(&mut File) -> io::Result<()>) -
     // header of one mdat over everything up to the index, in a single write.
     let mut edit = Vec::with_capacity(moov_box.size as usize + 12);
     edit.extend_from_slice(b"free");
-    edit.extend_from_slice(&movie.moov[8..]);
+    edit.extend_from_slice(&moov[8..]);
     edit.u32(1);
     edit.extend_from_slice(b"mdat");
     edit.u64(len - boxes[2].at);
@@ -575,6 +580,26 @@ mod tests {
         assert_eq!(after[kept.clone()], before[kept]);
         let info = crate::mp4::trim::info(&path).unwrap();
         assert!((info.duration - 2.0).abs() < 1e-9, "{}", info.duration);
+    }
+
+    #[test]
+    fn invalid_fragment_times_and_incomplete_track_headers_leave_the_file_untouched() {
+        for (i, time) in [i64::MAX as u64, u64::MAX].into_iter().enumerate() {
+            let path = crashed(&format!("bad-clock-{i}.mp4"), 30);
+            let mut data = std::fs::read(&path).unwrap();
+            let at = data.windows(4).position(|w| w == b"tfdt").unwrap() + 8;
+            data[at..at + 8].copy_from_slice(&time.to_be_bytes());
+            std::fs::write(&path, &data).unwrap();
+            assert!(repair(&path).is_err());
+            assert_eq!(std::fs::read(path).unwrap(), data);
+        }
+        let path = crashed("missing-stsd.mp4", 30);
+        let mut data = std::fs::read(&path).unwrap();
+        let at = data.windows(4).position(|w| w == b"stsd").unwrap();
+        data[at..at + 4].copy_from_slice(b"free");
+        std::fs::write(&path, &data).unwrap();
+        assert!(repair(&path).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), data);
     }
 
     #[test]

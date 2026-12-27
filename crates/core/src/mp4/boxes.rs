@@ -4,13 +4,14 @@ use crate::packet::{Codec, AUDIO_RATE};
 
 pub const MOVIE_TIMESCALE: u32 = 1000;
 
-pub fn bx(out: &mut Vec<u8>, kind: &[u8; 4], f: impl FnOnce(&mut Vec<u8>)) {
+pub fn bx<T>(out: &mut Vec<u8>, kind: &[u8; 4], f: impl FnOnce(&mut Vec<u8>) -> T) -> T {
     let at = out.len();
     out.extend_from_slice(&[0; 4]);
     out.extend_from_slice(kind);
-    f(out);
+    let result = f(out);
     let size = (out.len() - at) as u32;
     out[at..at + 4].copy_from_slice(&size.to_be_bytes());
+    result
 }
 
 pub fn full(out: &mut Vec<u8>, kind: &[u8; 4], version: u8, flags: u32, f: impl FnOnce(&mut Vec<u8>)) {
@@ -78,7 +79,7 @@ impl Table {
             _ => self.stts.push((1, delta)),
         }
         self.sizes.push(size);
-        if key {
+        if key && self.is_video() {
             self.sync.push(self.sizes.len() as u32);
         }
     }
@@ -93,7 +94,7 @@ impl Table {
 }
 
 fn to_movie(ticks: u64, timescale: u32) -> u64 {
-    ticks * MOVIE_TIMESCALE as u64 / timescale as u64
+    (ticks as u128 * MOVIE_TIMESCALE as u128 / timescale as u128).min(u64::MAX as u128) as u64
 }
 
 /// Version 1 (64-bit times) is only for durations past 32 bits, 24.8 hours of 48 kHz audio, so

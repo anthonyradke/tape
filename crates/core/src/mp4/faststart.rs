@@ -17,56 +17,104 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_string())
 }
 
+/// Read just the next header in a bounded region, advancing past its payload. This can
+/// walk the movie's nested headers without reading the media or individual sample sizes.
+pub(super) fn next_box(file: &mut File, rest: &mut Range<u64>) -> io::Result<Option<([u8; 4], Range<u64>)>> {
+    let at = rest.start;
+    if rest.end - at < 8 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(at))?;
+    let mut head = [0u8; 8];
+    file.read_exact(&mut head)?;
+    let kind = head[4..8].try_into().unwrap();
+    let (size, header) = match u32::from_be_bytes(head[..4].try_into().unwrap()) {
+        0 => (rest.end - at, 8),
+        1 => {
+            if rest.end - at < 16 {
+                return Err(invalid("short extended size"));
+            }
+            file.read_exact(&mut head)?;
+            (u64::from_be_bytes(head), 16)
+        }
+        size => (size as u64, 8),
+    };
+    if size < header || size > rest.end - at {
+        return Err(invalid("damaged MP4 box"));
+    }
+    rest.start += size;
+    Ok(Some((kind, at + header..rest.start)))
+}
+
 /// Top-level boxes as (type, start, length).
 pub(crate) fn top_level(file: &mut File) -> io::Result<Vec<([u8; 4], u64, u64)>> {
-    let end = file.metadata()?.len();
+    let mut rest = 0..file.metadata()?.len();
     let mut boxes = Vec::new();
     let mut at = 0;
-    while at + 8 <= end {
-        file.seek(SeekFrom::Start(at))?;
-        let mut head = [0u8; 16];
-        file.read_exact(&mut head[..8])?;
-        let mut size = u32::from_be_bytes(head[..4].try_into().unwrap()) as u64;
-        let kind: [u8; 4] = head[4..8].try_into().unwrap();
-        let mut header = 8;
-        if size == 1 {
-            file.read_exact(&mut head[8..16])?;
-            size = u64::from_be_bytes(head[8..16].try_into().unwrap());
-            header = 16;
-        } else if size == 0 {
-            size = end - at;
-        }
-        // Sizes come from the file: one past its end, or so large the sum wraps, is damage.
-        if size < header || at.checked_add(size).is_none_or(|box_end| box_end > end) {
-            return Err(invalid("damaged MP4 box"));
-        }
-        boxes.push((kind, at, size));
-        at += size;
+    while let Some((kind, body)) = next_box(file, &mut rest)? {
+        boxes.push((kind, at, body.end - at));
+        at = body.end;
     }
     Ok(boxes)
 }
 
+/// Write a front index using offsets relative to the media payload, then add the measured
+/// header length in place. Only a file crossing 4 GiB because of its header needs a second pass.
+pub(super) fn front_index(prefix: u64, payload: u64, mut build: impl FnMut(bool) -> io::Result<Vec<u8>>) -> io::Result<Vec<u8>> {
+    let mut wide = payload > u32::MAX as u64;
+    loop {
+        let mut index = build(wide)?;
+        if index.len() as u64 > MAX_MOOV {
+            return Err(invalid("index too large"));
+        }
+        let data_at = prefix + index.len() as u64 + 16; // extended mdat header
+        let end = payload.checked_add(data_at).ok_or_else(|| invalid("file too large"))?;
+        if !wide && end > u32::MAX as u64 {
+            wide = true;
+            continue;
+        }
+        shift_offsets(&mut index[8..], data_at, &(0..u64::MAX))?;
+        return Ok(index);
+    }
+}
+
 /// Adds `shift` to every chunk offset under `data`, a run of boxes, that points into `moved`.
 fn shift_offsets(data: &mut [u8], shift: u64, moved: &Range<u64>) -> io::Result<()> {
-    let mut at = 0;
-    while at + 8 <= data.len() {
-        let size = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
-        let kind: [u8; 4] = data[at + 4..at + 8].try_into().unwrap();
-        // 64-bit sizes never occur inside a moov of a sane size.
-        if size < 8 || at + size > data.len() {
+    shift_children(data, shift, moved, 0)
+}
+
+fn shift_children(mut data: &mut [u8], shift: u64, moved: &Range<u64>, depth: usize) -> io::Result<()> {
+    if depth > CONTAINERS.len() {
+        return Err(invalid("too many nested MP4 boxes"));
+    }
+    while data.len() >= 8 {
+        let size = u32::from_be_bytes(data[..4].try_into().unwrap());
+        let kind: [u8; 4] = data[4..8].try_into().unwrap();
+        let (size, header) = match size {
+            0 => (data.len(), 8),
+            1 => {
+                let bytes = data.get(8..16).ok_or_else(|| invalid("short extended size"))?;
+                let size = usize::try_from(u64::from_be_bytes(bytes.try_into().unwrap())).map_err(|_| invalid("box too large"))?;
+                (size, 16)
+            }
+            _ => (size as usize, 8),
+        };
+        if size < header || size > data.len() {
             return Err(invalid("damaged box in moov"));
         }
-        let body = &mut data[at + 8..at + size];
+        let (this, rest) = data.split_at_mut(size);
+        data = rest;
+        let body = &mut this[header..];
         if CONTAINERS.iter().any(|c| **c == kind) {
-            shift_offsets(body, shift, moved)?;
+            shift_children(body, shift, moved, depth + 1)?;
         } else if &kind == b"stco" || &kind == b"co64" {
             let wide = &kind == b"co64";
             let width = if wide { 8 } else { 4 };
             let count = u32::from_be_bytes(body.get(4..8).ok_or_else(|| invalid("short stco"))?.try_into().unwrap()) as usize;
-            if body.len() < 8 + count * width {
+            if count > (body.len() - 8) / width {
                 return Err(invalid("short stco"));
             }
-            for entry in body[8..8 + count * width].chunks_exact_mut(width) {
+            for entry in body[8..].chunks_exact_mut(width).take(count) {
                 let v = if wide { u64::from_be_bytes(entry.try_into().unwrap()) } else { u32::from_be_bytes(entry.try_into().unwrap()) as u64 };
                 if !moved.contains(&v) {
                     continue;
@@ -80,14 +128,17 @@ fn shift_offsets(data: &mut [u8], shift: u64, moved: &Range<u64>) -> io::Result<
                 }
             }
         }
-        at += size;
     }
     Ok(())
 }
 
 fn copy_range(from: &mut File, to: &mut impl Write, start: u64, length: u64) -> io::Result<()> {
+    if length == 0 {
+        return Ok(());
+    }
     from.seek(SeekFrom::Start(start))?;
-    let copied = io::copy(&mut BufReader::with_capacity(1 << 20, from.take(length)), to)?;
+    let capacity = length.min(1 << 20) as usize;
+    let copied = io::copy(&mut BufReader::with_capacity(capacity, from.take(length)), to)?;
     if copied != length {
         return Err(invalid("file ended early"));
     }
@@ -113,12 +164,22 @@ pub fn faststart(path: &Path) -> io::Result<bool> {
     // Everything between the first mdat and the moov moves down by the moov's length. What comes
     // after the moov (another mdat, say) stays where it is.
     let insert = boxes[mdat].1;
-    shift_offsets(&mut index[8..], moov_len, &(insert..moov_start))?;
+    // A zero size means through EOF, which is no longer true after moving the box.
+    let header = match u32::from_be_bytes(index[..4].try_into().unwrap()) {
+        0 => {
+            index[..4].copy_from_slice(&(moov_len as u32).to_be_bytes());
+            8
+        }
+        1 => 16,
+        _ => 8,
+    };
+    shift_offsets(&mut index[header..], moov_len, &(insert..moov_start))?;
 
     let end = file.metadata()?.len();
     let temporary = path.with_extension("faststart.tmp");
+    let temp = File::create_new(&temporary)?;
     let result = (|| {
-        let mut out = BufWriter::with_capacity(1 << 20, File::create(&temporary)?);
+        let mut out = BufWriter::with_capacity(1 << 20, temp);
         copy_range(&mut file, &mut out, 0, insert)?;
         out.write_all(&index)?;
         copy_range(&mut file, &mut out, insert, moov_start - insert)?;
@@ -175,6 +236,66 @@ mod tests {
             });
         });
         out
+    }
+
+    #[test]
+    fn front_index_uses_the_actual_header_at_the_32_bit_boundary() {
+        let prefix = 40;
+        let narrow = index(false, &[0, 4096]);
+        let base = prefix + narrow.len() as u64 + 16;
+        let payload = u32::MAX as u64 - base;
+        let build = |wide| Ok(index(wide, &[0, 4096]));
+        assert_eq!(front_index(prefix, payload, build).unwrap(), index(false, &[base, base + 4096]));
+        let wider = prefix + index(true, &[0, 4096]).len() as u64 + 16;
+        assert_eq!(front_index(prefix, payload + 1, build).unwrap(), index(true, &[wider, wider + 4096]));
+        assert!(front_index(prefix, u64::MAX, build).is_err());
+    }
+
+    #[test]
+    fn moving_a_final_zero_or_extended_size_moov_keeps_the_media_visible() {
+        for extended in [false, true] {
+            let mut data = Vec::new();
+            bx(&mut data, b"ftyp", |o| o.zeros(8));
+            let at = data.len() as u64 + 8;
+            bx(&mut data, b"mdat", |o| o.extend_from_slice(b"DATA"));
+            let body = index(false, &[at]);
+            let size = body.len() as u64 + if extended { 8 } else { 0 };
+            data.u32(u32::from(extended));
+            data.extend_from_slice(b"moov");
+            if extended {
+                data.u64(size);
+            }
+            data.extend_from_slice(&body[8..]);
+            let path = file_with(if extended { "extended.mp4" } else { "to-end.mp4" }, &data);
+            assert!(faststart(&path).unwrap());
+            let moved = std::fs::read(&path).unwrap();
+            let boxes = top_level(&mut File::open(&path).unwrap()).unwrap();
+            assert_eq!(boxes[1], (*b"moov", 16, size));
+            assert_eq!(boxes[2], (*b"mdat", 16 + size, 12));
+            assert_eq!(&moved[(at + size) as usize..], b"DATA");
+            assert_eq!(&moved[16 + size as usize - 4..16 + size as usize], &((at + size) as u32).to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn deeply_nested_boxes_and_busy_temporary_files_are_refused() {
+        let mut nested = index(false, &[0]);
+        for _ in 0..8 {
+            let mut parent = Vec::new();
+            bx(&mut parent, b"trak", |o| o.extend_from_slice(&nested));
+            nested = parent;
+        }
+        assert!(shift_offsets(&mut nested, 1, &(0..1000)).is_err());
+
+        let mut data = Vec::new();
+        bx(&mut data, b"mdat", |o| o.extend_from_slice(b"DATA"));
+        data.extend_from_slice(&index(false, &[8]));
+        let path = file_with("busy.mp4", &data);
+        let temp = path.with_extension("faststart.tmp");
+        std::fs::write(&temp, b"another writer").unwrap();
+        assert!(faststart(&path).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), data);
+        assert_eq!(std::fs::read(temp).unwrap(), b"another writer");
     }
 
     #[test]

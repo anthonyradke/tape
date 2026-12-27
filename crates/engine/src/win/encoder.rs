@@ -7,6 +7,7 @@ use std::ptr::null_mut;
 
 use nvenc::*;
 use tape_core::ipc::CodecLimit;
+use tape_core::mp4::codec::{parse_frame, Parsed};
 use tape_core::packet::Codec;
 use tape_core::settings::{Preset, Settings};
 use windows::core::{s, w, Interface};
@@ -92,6 +93,28 @@ fn check(status: NVENCSTATUS, what: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("NVENC {what}: {}", status_name(status)))
+    }
+}
+
+/// Pair each successful map or lock with exactly one release, even if parsing unwinds.
+struct Release<F: FnOnce() -> NVENCSTATUS>(Option<F>);
+
+impl<F: FnOnce() -> NVENCSTATUS> Release<F> {
+    fn new(release: F) -> Self {
+        Self(Some(release))
+    }
+
+    fn finish(mut self) -> NVENCSTATUS {
+        let release = self.0.take().unwrap();
+        release()
+    }
+}
+
+impl<F: FnOnce() -> NVENCSTATUS> Drop for Release<F> {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.take() {
+            release();
+        }
     }
 }
 
@@ -373,13 +396,15 @@ impl Encoder {
     }
 
     /// Encodes the registered texture. Blocks until the bitstream is ready.
-    pub fn encode(&mut self, timestamp: u64, force_key: bool) -> Result<Vec<u8>, String> {
+    pub fn encode(&mut self, codec: Codec, timestamp: u64, force_key: bool) -> Result<Option<Parsed>, String> {
         let api = &self.library.api;
         unsafe {
             let mut map: NV_ENC_MAP_INPUT_RESOURCE = zeroed();
             map.version = MAP_INPUT_RESOURCE_VER;
             map.registeredResource = self.registered;
+            let unmap = api.nvEncUnmapInputResource.unwrap();
             check(api.nvEncMapInputResource.unwrap()(self.session, &mut map), "map input")?;
+            let _input = Release::new(|| unmap(self.session, map.mappedResource));
 
             let mut picture: NV_ENC_PIC_PARAMS = zeroed();
             picture.version = PIC_PARAMS_VER;
@@ -398,26 +423,35 @@ impl Encoder {
             self.frame = self.frame.wrapping_add(1);
 
             let status = api.nvEncEncodePicture.unwrap()(self.session, &mut picture);
-            let result = match status {
-                NV_ENC_SUCCESS => self.read_output(),
+            match status {
+                NV_ENC_SUCCESS => self.read_output(codec),
                 // Buffering a frame. Without B-frames this shouldn't happen, and it isn't a failure.
-                NV_ENC_ERR_NEED_MORE_INPUT => Ok(Vec::new()),
-                other => check(other, "encode").map(|_| Vec::new()),
-            };
-            api.nvEncUnmapInputResource.unwrap()(self.session, map.mappedResource);
-            result
+                NV_ENC_ERR_NEED_MORE_INPUT => Ok(None),
+                other => check(other, "encode").map(|_| None),
+            }
         }
     }
 
-    unsafe fn read_output(&self) -> Result<Vec<u8>, String> {
+    unsafe fn read_output(&self, codec: Codec) -> Result<Option<Parsed>, String> {
         let api = &self.library.api;
         let mut lock: NV_ENC_LOCK_BITSTREAM = zeroed();
         lock.version = LOCK_BITSTREAM_VER;
         lock.outputBitstream = self.bitstream;
+        let unlock = api.nvEncUnlockBitstream.unwrap();
         check(api.nvEncLockBitstream.unwrap()(self.session, &mut lock), "read bitstream")?;
-        let data = std::slice::from_raw_parts(lock.bitstreamBufferPtr as *const u8, lock.bitstreamSizeInBytes as usize).to_vec();
-        check(api.nvEncUnlockBitstream.unwrap()(self.session, self.bitstream), "release bitstream")?;
-        Ok(data)
+        let output = Release::new(|| unlock(self.session, self.bitstream));
+        let parsed = if lock.bitstreamSizeInBytes == 0 {
+            None
+        } else {
+            if lock.bitstreamBufferPtr.is_null() {
+                return Err("NVENC read bitstream: missing buffer".into());
+            }
+            // NVENC owns these bytes until unlock. Only the owned MP4 sample and config escape.
+            let data = std::slice::from_raw_parts(lock.bitstreamBufferPtr.cast::<u8>(), lock.bitstreamSizeInBytes as usize);
+            Some(parse_frame(codec, data))
+        };
+        check(output.finish(), "release bitstream")?;
+        Ok(parsed)
     }
 }
 
@@ -433,5 +467,42 @@ impl Drop for Encoder {
             }
             api.nvEncDestroyEncoder.unwrap()(self.session);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[test]
+    fn reports_an_unlock_error_without_retrying() {
+        let mut calls = 0;
+        let output = Release::new(|| {
+            calls += 1;
+            NV_ENC_ERR_INVALID_CALL
+        });
+        assert_eq!(output.finish(), NV_ENC_ERR_INVALID_CALL);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn unwinding_unlocks_before_unmapping() {
+        let calls = RefCell::new(Vec::new());
+        let release = |what| {
+            let calls = &calls;
+            Release::new(move || {
+                calls.borrow_mut().push(what);
+                NV_ENC_SUCCESS
+            })
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _input = release("unmap");
+            let _output = release("unlock");
+            panic!("parser failed");
+        }));
+        assert!(result.is_err());
+        assert_eq!(calls.into_inner(), ["unlock", "unmap"]);
     }
 }

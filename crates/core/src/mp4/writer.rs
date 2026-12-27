@@ -10,14 +10,25 @@ const NON_SYNC_FLAGS: u32 = 0x0101_0000;
 /// A fragment closes at the first keyframe after this long, which is how much a crash can lose.
 const FRAGMENT_SECONDS: i64 = 2;
 
-fn tables(tracks: &Tracks) -> Vec<Table> {
+fn bad_input(what: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, what)
+}
+
+fn tables(tracks: &Tracks) -> io::Result<Vec<Table>> {
     let v = &tracks.video;
+    if v.fps == 0 || v.width > u16::MAX as u32 || v.height > u16::MAX as u32 {
+        return Err(bad_input("invalid video format"));
+    }
     let video = Kind::Video { codec: v.codec, width: v.width, height: v.height, config: v.config.clone() };
     let mut out = vec![Table::new(video, "Video".into(), v.fps)];
     for a in &tracks.audio {
+        // esds uses a one-byte descriptor length (7 payload bits).
+        if a.asc.len() > 127 - 23 {
+            return Err(bad_input("audio configuration too large"));
+        }
         out.push(Table::new(Kind::Audio { asc: a.asc.clone() }, a.name.clone(), crate::packet::AUDIO_RATE));
     }
-    out
+    Ok(out)
 }
 
 struct Sample {
@@ -62,7 +73,7 @@ pub struct Mp4Writer<W: Write + Seek> {
 
 impl<W: Write + Seek> Mp4Writer<W> {
     pub fn new(mut out: W, tracks: &Tracks) -> io::Result<Self> {
-        let tables = tables(tracks);
+        let tables = tables(tracks)?;
         let mut head = Vec::new();
         ftyp(&mut head, tracks.video.codec);
         let init_moov_at = head.len() as u64;
@@ -130,6 +141,9 @@ impl<W: Write + Seek> Mp4Writer<W> {
     /// written before it, which still play, and anything more would point at the wrong bytes.
     pub fn push(&mut self, packet: &Packet, timescale: u32) -> io::Result<()> {
         self.check()?;
+        if timescale == 0 || packet.track as usize >= self.tracks.len() || packet.data.len() > u32::MAX as usize {
+            return Err(bad_input("invalid media packet"));
+        }
         let us = packet.micros(timescale);
         let origin_us = match self.origin_us {
             Some(o) => o,
@@ -148,7 +162,7 @@ impl<W: Write + Seek> Mp4Writer<W> {
         }
         let t = &mut self.tracks[packet.track as usize];
         if let Some((pts, key, data)) = t.held.take() {
-            let duration = (packet.pts - pts).clamp(1, u32::MAX as i64) as u32;
+            let duration = packet.pts.saturating_sub(pts).clamp(1, u32::MAX as i64) as u32;
             t.last_duration = duration;
             t.fragment.push(Sample { duration, key, data });
             if packet.track == 0 {
@@ -161,7 +175,7 @@ impl<W: Write + Seek> Mp4Writer<W> {
         let t = &mut self.tracks[packet.track as usize];
         if !t.started {
             t.started = true;
-            t.table.start = (packet.pts - t.origin).max(0);
+            t.table.start = packet.pts.saturating_sub(t.origin).max(0);
             t.fragment_start = t.table.start;
         }
         t.held = Some((packet.pts, packet.key, packet.data.clone()));
@@ -190,11 +204,8 @@ impl<W: Write + Seek> Mp4Writer<W> {
         if self.tracks.iter().all(|t| t.fragment.is_empty()) {
             return Ok(());
         }
-        self.sequence += 1;
-        // The moof's size doesn't depend on the offsets inside it, so build it twice.
-        let moof_len = self.moof(0).len() as u32;
-        let moof = self.moof(moof_len + 8);
-        let payload: u64 = self.tracks.iter().flat_map(|t| &t.fragment).map(|s| s.data.len() as u64).sum();
+        self.sequence = self.sequence.checked_add(1).ok_or_else(|| bad_input("too many fragments"))?;
+        let (moof, payload) = self.moof()?;
 
         let moof_at = self.pos;
         self.out.write_all(&moof)?;
@@ -220,11 +231,12 @@ impl<W: Write + Seek> Mp4Writer<W> {
         Ok(())
     }
 
-    fn moof(&self, data_offset: u32) -> Vec<u8> {
+    fn moof(&self) -> io::Result<(Vec<u8>, u64)> {
         let mut out = Vec::new();
+        let mut offsets = Vec::with_capacity(self.tracks.len());
+        let mut payload = 0u64;
         bx(&mut out, b"moof", |o| {
             full(o, b"mfhd", 0, 0, |o| o.u32(self.sequence));
-            let mut offset = data_offset;
             for (i, t) in self.tracks.iter().enumerate() {
                 if t.fragment.is_empty() {
                     continue;
@@ -234,18 +246,28 @@ impl<W: Write + Seek> Mp4Writer<W> {
                     full(o, b"tfdt", 1, 0, |o| o.u64(t.fragment_start as u64));
                     full(o, b"trun", 0, 0x000701, |o| {
                         o.u32(t.fragment.len() as u32);
-                        o.u32(offset);
+                        offsets.push((o.len(), payload));
+                        o.u32(0);
                         for s in &t.fragment {
+                            payload += s.data.len() as u64;
                             o.u32(s.duration);
                             o.u32(s.data.len() as u32);
                             o.u32(if s.key { SYNC_FLAGS } else { NON_SYNC_FLAGS });
                         }
                     });
                 });
-                offset += t.fragment.iter().map(|s| s.data.len() as u32).sum::<u32>();
             }
         });
-        out
+        // trun uses a signed 32-bit offset from the start of moof, and this mdat has an
+        // eight-byte header. Check both before writing any part of the fragment.
+        if payload > u32::MAX as u64 - 8 || out.len() > u32::MAX as usize {
+            return Err(bad_input("fragment too large"));
+        }
+        for (at, relative) in offsets {
+            let offset = i32::try_from(out.len() as u64 + 8 + relative).map_err(|_| bad_input("fragment offset too large"))?;
+            out[at..at + 4].copy_from_slice(&offset.to_be_bytes());
+        }
+        Ok((out, payload))
     }
 
     /// Writes the final index. Leaves an ordinary MP4: the fragments become opaque bytes inside
@@ -266,9 +288,10 @@ impl<W: Write + Seek> Mp4Writer<W> {
         }
         self.flush_fragment()?;
 
-        let tables: Vec<Table> = self.tracks.iter().map(|t| t.table.clone()).collect();
+        let chapters = chapters::udta(&self.chapters());
+        let tables: Vec<Table> = self.tracks.into_iter().map(|t| t.table).collect();
         let mut index = Vec::new();
-        moov_with(&mut index, &tables, false, &chapters::udta(&self.chapters()));
+        moov_with(&mut index, &tables, false, &chapters);
         self.out.write_all(&index)?;
         self.out.flush()?;
         let size = self.pos + index.len() as u64;
@@ -299,116 +322,96 @@ pub fn write_clip<W: Write>(out: W, tracks: &Tracks, packets: &[Packet]) -> io::
     write_clip_until(out, tracks, packets, None)
 }
 
-pub(crate) fn write_clip_until<W: Write>(mut out: W, tracks: &Tracks, packets: &[Packet], end_us: Option<i64>) -> io::Result<u64> {
-    let mut tables = tables(tracks);
+pub(crate) fn write_clip_until<'a, W: Write>(
+    mut out: W,
+    tracks: &Tracks,
+    packets: impl IntoIterator<Item = &'a Packet>,
+    end_us: Option<i64>,
+) -> io::Result<u64> {
+    let mut tables = tables(tracks)?;
     let mut by_track: Vec<Vec<&Packet>> = vec![Vec::new(); tables.len()];
     for p in packets {
-        by_track[p.track as usize].push(p);
+        let list = by_track.get_mut(p.track as usize).ok_or_else(|| bad_input("unknown track"))?;
+        list.push(p);
     }
     let Some(first) = by_track[0].first() else {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "clip has no video"));
+        return Err(bad_input("clip has no video"));
     };
     let origin_us = first.micros(tracks.video.fps);
-    let end_of_chunk: Vec<i64> = by_track[0]
-        .iter()
-        .filter(|p| p.key)
-        .skip(1)
-        .map(|p| p.micros(tracks.video.fps))
-        .chain([i64::MAX])
-        .collect();
 
     // Drop audio from before the first frame and fix each track's start.
     for (i, list) in by_track.iter_mut().enumerate().skip(1) {
         let ts = tables[i].timescale;
-        list.retain(|p| p.micros(ts) >= origin_us);
+        let skip = list.partition_point(|p| p.micros(ts) < origin_us);
+        list.drain(..skip);
         if let Some(p) = list.first() {
-            tables[i].start = (p.pts - from_micros(origin_us, ts)).max(0);
-        }
-    }
-
-    // Chunks in file order: every track's samples up to each keyframe.
-    let mut order: Vec<(usize, usize, usize)> = Vec::new();
-    let mut next = vec![0usize; by_track.len()];
-    for &end in &end_of_chunk {
-        for (i, list) in by_track.iter().enumerate() {
-            let ts = tables[i].timescale;
-            let from = next[i];
-            let mut to = from;
-            while to < list.len() && list[to].micros(ts) < end {
-                to += 1;
-            }
-            if to > from {
-                order.push((i, from, to));
-                next[i] = to;
-            }
+            tables[i].start = p.pts.saturating_sub(from_micros(origin_us, ts)).max(0);
         }
     }
 
     for (i, list) in by_track.iter().enumerate() {
         let table = &mut tables[i];
-        let fallback = if i == 0 { 1 } else { crate::packet::AAC_FRAME as u32 };
-        let mut last = fallback;
+        table.sizes.reserve_exact(list.len());
+        let mut last = if i == 0 { 1 } else { crate::packet::AAC_FRAME as u32 };
         for (n, p) in list.iter().enumerate() {
             let duration = match list.get(n + 1) {
-                Some(next) => (next.pts - p.pts).clamp(1, u32::MAX as i64) as u32,
+                Some(next) => next.pts.saturating_sub(p.pts).clamp(1, u32::MAX as i64) as u32,
                 // A replay can end mid-hold. The previous gap says nothing about
                 // this one. Undo the rounding down in to_micros and include the last tick.
                 None if i == 0 => end_us.map_or(last, |end| {
-                    let last_pts = from_micros(end + 1, tracks.video.fps);
-                    (last_pts + 1 - p.pts).clamp(1, u32::MAX as i64) as u32
+                    let last_pts = from_micros(end.saturating_add(1), tracks.video.fps);
+                    last_pts.saturating_sub(p.pts).saturating_add(1).clamp(1, u32::MAX as i64) as u32
                 }),
                 None => last,
             };
             last = duration;
-            table.add_sample(duration, p.data.len() as u32, p.key);
+            let size = u32::try_from(p.data.len()).map_err(|_| bad_input("sample too large"))?;
+            table.add_sample(duration, size, p.key);
         }
     }
 
-    let payload: u64 = order
-        .iter()
-        .flat_map(|&(i, from, to)| &by_track[i][from..to])
-        .map(|p| p.data.len() as u64)
-        .sum();
-
-    let mut head = Vec::new();
-    ftyp(&mut head, tracks.video.codec);
-    let ftyp_len = head.len() as u64;
-
-    // moov's size depends on the width of its offsets, not their values: fix the width up front
-    // (the margin covers the headers), measure with placeholder offsets, then place for real.
-    let wide = payload + (1 << 26) > u32::MAX as u64;
-    for t in &mut tables {
-        t.wide = wide;
+    // Chunks in file order: every track's samples up to each keyframe. Packets on a track
+    // arrive in timestamp order. Work out the offsets relative to the start of mdat once.
+    let mut order: Vec<(usize, usize, usize)> = Vec::new();
+    let mut next = vec![0usize; by_track.len()];
+    let mut payload = 0u64;
+    let boundaries = by_track[0].iter().filter(|p| p.key).skip(1).map(|p| p.micros(tracks.video.fps));
+    for end in boundaries.map(Some).chain([None]) {
+        for (i, list) in by_track.iter().enumerate() {
+            let t = &mut tables[i];
+            let from = next[i];
+            let to = end.map_or(list.len(), |end| from + list[from..].partition_point(|p| p.micros(t.timescale) < end));
+            if to > from {
+                order.push((i, from, to));
+                t.chunks.push((payload, (to - from) as u32));
+                payload += t.sizes[from..to].iter().map(|&s| s as u64).sum::<u64>();
+                next[i] = to;
+            }
+        }
     }
-    let place = |tables: &mut Vec<Table>, base: u64| {
-        let mut at = base;
-        for t in tables.iter_mut() {
-            t.chunks.clear();
-        }
-        for &(i, from, to) in &order {
-            tables[i].chunks.push((at, (to - from) as u32));
-            at += by_track[i][from..to].iter().map(|p| p.data.len() as u64).sum::<u64>();
-        }
-    };
-    place(&mut tables, 0);
-    let mut sized = Vec::new();
-    moov(&mut sized, &tables, false);
-    let data_at = ftyp_len + sized.len() as u64 + 16;
-    place(&mut tables, data_at);
-    moov(&mut head, &tables, false);
-    debug_assert_eq!(head.len() as u64 + 16, data_at);
 
-    head.u32(1);
-    head.extend_from_slice(b"mdat");
-    head.u64(payload + 16);
-    out.write_all(&head)?;
+    let mut prefix = Vec::new();
+    ftyp(&mut prefix, tracks.video.codec);
+    let mut index = super::faststart::front_index(prefix.len() as u64, payload, |wide| {
+        for t in &mut tables {
+            t.wide = wide;
+        }
+        let mut index = Vec::new();
+        moov(&mut index, &tables, false);
+        Ok(index)
+    })?;
+    index.u32(1);
+    index.extend_from_slice(b"mdat");
+    index.u64(payload + 16);
+    out.write_all(&prefix)?;
+    out.write_all(&index)?;
     for &(i, from, to) in &order {
         for p in &by_track[i][from..to] {
             out.write_all(&p.data)?;
         }
     }
     out.flush()?;
-    Ok(data_at + payload)
+    Ok(prefix.len() as u64 + index.len() as u64 + payload)
 }
 
 #[cfg(test)]
@@ -474,6 +477,121 @@ mod tests {
             i += size as usize;
         }
         out
+    }
+
+    #[test]
+    fn variable_rate_recordings_clips_and_cuts_keep_the_capture_clock() {
+        use crate::mp4::trim::{capture_fps, info, trim};
+        let dir = std::env::temp_dir().join(format!("tape-clock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+            let mut t = tracks();
+            t.video.fps = 120;
+            t.video.codec = codec;
+            let packets: Vec<_> = [0, 1, 2, 120, 121, 239, 240, 241, 359, 360, 479, 480, 481].into_iter().map(|n| {
+                Packet { key: n % 240 == 0, ..frame(n) }
+            }).collect();
+            let path = dir.join(format!("{codec:?}.mp4"));
+            let cut = dir.join(format!("{codec:?}-cut.mp4"));
+            let mut clip = Vec::new();
+            let size = write_clip(&mut clip, &t, &packets).unwrap();
+            assert_eq!(size as usize, clip.len());
+            std::fs::write(&path, &clip).unwrap();
+            assert_eq!(capture_fps(&path), Some(120));
+            let timing = info(&path).unwrap();
+            assert_eq!(timing.keyframes, [0.0, 2.0, 4.0]);
+            assert!((timing.duration - 482.0 / 120.0).abs() < 1e-9);
+            let mut w = Mp4Writer::new(Cursor::new(Vec::new()), &t).unwrap();
+            for p in &packets {
+                w.push(p, 120).unwrap();
+            }
+            std::fs::write(&path, w.out.get_ref()).unwrap();
+            assert_eq!(capture_fps(&path), None, "unfinished");
+            w.set_markers(vec![500_000, 2_250_000]);
+            let (recording, bytes) = w.finish().unwrap();
+            assert_eq!(bytes as usize, recording.get_ref().len());
+            std::fs::write(&path, recording.into_inner()).unwrap();
+            assert_eq!(capture_fps(&path), Some(120));
+            assert_eq!(info(&path).unwrap().markers, [0.5, 2.25]);
+            // The frame at 3 s is held to tick 479. Cutting during the hold keeps the duration.
+            let (begin, end) = trim(&path, &cut, 2.5, 3.1).unwrap();
+            assert_eq!(begin, 2.0);
+            assert!((end - 479.0 / 120.0).abs() < 1e-9);
+            assert_eq!(capture_fps(&cut), Some(120));
+            let kept = info(&cut).unwrap();
+            assert!((kept.duration - (end - begin)).abs() < 1e-9);
+            assert_eq!(kept.markers, [0.25]);
+            clip[8] ^= 1;
+            std::fs::write(&path, clip).unwrap();
+            assert_eq!(capture_fps(&path), None, "another muxer's file type");
+        }
+    }
+
+    #[test]
+    fn large_clips_use_co64_and_oversized_fragments_are_refused_before_writing() {
+        // One shared allocation represents 4 GiB of payload. Keep just the header in memory.
+        #[derive(Default)]
+        struct Head {
+            data: Vec<u8>,
+            len: u64,
+        }
+
+        impl Write for Head {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.data.len() < 32_768 {
+                    self.data.extend_from_slice(&buf[..buf.len().min(32_768 - self.data.len())]);
+                }
+                self.len += buf.len() as u64;
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let t = tracks();
+        let data = Arc::new(vec![0; 1 << 20]);
+        let packets: Vec<_> = (0..=4096).map(|n| Packet { track: 0, pts: n, key: n % 4096 == 0, data: data.clone() }).collect();
+        let mut head = Head::default();
+        let written = write_clip(&mut head, &t, &packets).unwrap();
+        assert_eq!(written, head.len);
+        let at = head.data.windows(4).position(|b| b == b"co64").unwrap() + 12;
+        let first = u64::from_be_bytes(head.data[at..at + 8].try_into().unwrap());
+        let second = u64::from_be_bytes(head.data[at + 8..at + 16].try_into().unwrap());
+        assert_eq!(first, written - (4097 << 20));
+        assert_eq!(second, first + (1u64 << 32));
+
+        for (count, audio) in [(4096, false), (2048, true)] {
+            let file = Rc::new(RefCell::new(Cursor::new(Vec::new())));
+            let mut w = Mp4Writer::new(Disk { file: file.clone(), room: 100_000 }, &t).unwrap();
+            let initial = file.borrow().get_ref().len();
+            for p in &packets[..count] {
+                w.push(p, 10).unwrap();
+            }
+            if audio {
+                // A second track needs a signed trun offset after 2 GiB of video.
+                w.push(&Packet { track: 1, ..frame(0) }, 48_000).unwrap();
+            }
+            assert_eq!(w.finish().err().unwrap().kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(file.borrow().get_ref().len(), initial);
+        }
+    }
+
+    #[test]
+    fn invalid_tracks_and_packets_do_not_panic_or_write_a_clip() {
+        let mut t = tracks();
+        let mut bytes = Vec::new();
+        t.video.fps = 0;
+        assert!(Mp4Writer::new(Cursor::new(Vec::new()), &t).is_err());
+        assert!(write_clip(&mut bytes, &t, &[frame(0)]).is_err());
+        t.video.fps = 60;
+        let mut w = Mp4Writer::new(Cursor::new(Vec::new()), &t).unwrap();
+        let unknown = Packet { track: 7, ..frame(0) };
+        assert!(w.push(&frame(0), 0).is_err());
+        assert!(w.push(&unknown, 60).is_err());
+        assert!(write_clip(&mut bytes, &t, &[frame(0), unknown]).is_err());
+        assert!(bytes.is_empty());
     }
 
     #[test]

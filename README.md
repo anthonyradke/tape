@@ -41,15 +41,23 @@ OBS or ffmpeg underneath. It was written after the NVIDIA app's instant replay k
   Windows default device, tape's own sounds and clips played in it are left out of game audio.
 - Replay length and bitrate per game, applied while that game is in front without emptying the replay buffer.
 - A side panel over the game on Alt+Z with replay, recording, common settings and recent clips.
-- A gallery with thumbnails and a built-in player, filtered by game or by starred clips.
+- A gallery with thumbnail previews, search by game or filename, and sorting by date, size or name.
+  Filter by game, clips, recordings, stars or unfinished files. The result count includes their total size.
+- Press Ctrl+F or / in Clips to search, Enter to play the first match and Esc to clear the search.
+  Down moves focus into the results. Use the arrow keys to browse or Home and End to jump to either end.
+  In the player, P and N follow the current order. Choose a speed from 0.25× to 2× in the More menu.
 - Trimming in the player without re-encoding. The cut is saved as a new file beside the original and starts on the
   keyframe at or before the chosen point, at most two seconds early with tape's own clips.
-- Starring, renaming and deleting from the player, with keyboard shortcuts. Deleted clips go to the Recycle Bin.
+- Starring, renaming and deleting from the player, with keyboard shortcuts. Stars stay in sync between the
+  window and the overlay. Deleted clips go to the Recycle Bin.
 - Markers during a recording on a hotkey, saved as chapters that players show and the trim handles snap to.
-- Repair for recordings left unfinished by a crash or power cut, done in place.
+  Press `[` or `]` in the player to jump to the previous or next marker.
+- Repair for recordings left unfinished by a crash or power cut, done in place. The gallery checks for
+  unfinished files in the background as you browse.
 - Copy link: uploads a 1080p H.264 copy of a clip, or of the trim selection, with the mic mixed in, to a self-hosted Cloudflare Worker and copies a link that plays
   in a browser and embeds in chat apps, then expires after 7 days. Storage use against R2's free 10 GB is shown in
-  the app. See [share/README.md](share/README.md).
+  the app. Sharing a selection skips the original thumbnail to keep frames outside the cut private.
+  See [share/README.md](share/README.md).
 - Clips sorted into a folder per game under `Videos\Tape`, using NVIDIA's file names
   (`Fortnite 2026.10.08 - 22.14.44.26.DVR.mp4`, without `.DVR` for recordings). A clip from a monitor other than
   the main one adds its name after the time (`... 22.14.44.26 Monitor 2.DVR.mp4`).
@@ -100,6 +108,10 @@ Capture samples the screen at the selected frame rate. During replay, an unchang
 screen until the next update or keyframe. This gives replay clips variable frame timing while audio
 continues normally. Starting a recording switches the same encoder to writing every frame.
 
+When you save, tape looks up the first keyframe and shares blocks of packets with the file writer.
+It takes a snapshot of each selected monitor before writing the first file. Capture can keep adding
+frames and retiring old footage while the writer works through those snapshots.
+
 ### Two processes
 
 The app is two processes. The tray and window run in one, and capture and encoding in a child process
@@ -129,7 +141,8 @@ released after five minutes hidden.
 ### Game detection
 
 Game names come from Steam's manifests and from install folders of other stores, with a short table for
-games those don't cover. Anything else counts as a game if it fills a monitor without a title bar, and
+games those don't cover. While a slow Steam library is loading, tape uses the game's install folder name.
+Anything else counts as a game if it fills a monitor without a title bar, and
 takes its name from the window title. Everything else goes in `Desktop`.
 
 ### Updates
@@ -167,6 +180,29 @@ builds the app without one.
 `tape --self-test <file> [settings.json]` runs each stage of the pipeline and writes a plain text report, including
 a check that captured frames aren't black and a 4K encode. Settings > Run self-test starts the same command in its
 own process, because a process can only duplicate an output once and replay stays running during the test.
+
+### Performance checks
+
+The replay benchmark measures ingest, eviction, status queries and snapshots with synthetic packets
+in buffers from two minutes to an hour. The `freeze` measurements cover taking and dropping the
+snapshot used by the save command. The `walk` measurement includes reading each selected packet's
+timestamp. Both exclude writing the MP4.
+
+```sh
+cargo test --release -p tape-core --test ring_perf -- --ignored --nocapture
+```
+
+On Windows with Edge and Node.js installed, compare the gallery with a local Git revision.
+The example uses 10,000 clips and three rounds, alternating which version runs first.
+
+```powershell
+npm.cmd install --prefix target/qa --no-save --ignore-scripts playwright-core
+node scripts/bench-gallery.cjs 9c1eb5f 10000 3
+```
+
+The test uses a generated list, runs the actual gallery code, and measures through browser layout
+on open and when switching between All and Clips. Disk reads, communication with the app, video
+decoding and painting are outside the timing. Use `current` for the working tree alone.
 
 ## Layout
 

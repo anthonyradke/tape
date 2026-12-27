@@ -143,6 +143,7 @@ fn main() {
             update::install_update,
             catalog::recent,
             catalog::clips,
+            catalog::check_recordings,
             commands::save_thumb,
             commands::hide_overlay,
             commands::overlay_player,

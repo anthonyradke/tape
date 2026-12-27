@@ -10,6 +10,7 @@ let upd = {};
 const canDrawSettings = settingsGuard($("settings"), () => renderSettings(), () => !!listening);
 
 function renderSettings() {
+  if (!view || document.body.dataset.tab !== "settings") return;
   if (!canDrawSettings()) return; // drawn once they're free again
   const s = view.settings;
   const p = view.probe;
@@ -256,14 +257,20 @@ async function loadRecent() {
     while (recentDirty) {
       recentDirty = false;
       const folder = view.folder;
-      const data = await invoke("recent");
+      let data;
+      try {
+        data = await invoke("recent");
+      } catch (err) {
+        if (folder === view.folder && !recentDirty) {
+          $("clips").innerHTML = `<div class="empty-row">Couldn't load recent clips. ${esc(err)}</div>`;
+        }
+        continue;
+      }
       if (folder !== view.folder || recentDirty) continue;
       recent = { ...data, folder };
       renderClips();
       renderSettings();
     }
-  } catch (err) {
-    $("clips").innerHTML = `<div class="empty-row">Couldn't load recent clips. ${esc(err)}</div>`;
   } finally {
     readingRecent = false;
   }
@@ -434,6 +441,7 @@ function showTab(name) {
   document.querySelectorAll(".nav-tab").forEach((t) => t.classList.toggle("on", t.dataset.tabName === name));
   if (name === "gallery") return Gallery.load();
   if (name === "capture") loadRecent();
+  if (name === "settings") renderSettings();
 }
 
 // ---------- input ----------
@@ -629,8 +637,8 @@ listen("perftest", (e) => {
   $("report").hidden = false;
 });
 
-Cloud.onChange(() => {
-  if (!view) return;
+Cloud.onChange((progressPath) => {
+  if (!view || progressPath) return;
   renderLinks();
   renderAlerts();
   renderSettings();

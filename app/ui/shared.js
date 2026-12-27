@@ -338,7 +338,12 @@ const Cloud = (() => {
   const FULL = 0.95;
   let usage = null; // null until known, or while sharing isn't set up
   const jobs = new Map(); // path -> { stage, progress }
-  let changed = () => {};
+  const listeners = new Set();
+  // Only the open player's button depends on progress. Links, badges and storage
+  // change when the server reports new usage.
+  function changed(progressPath) {
+    for (const listener of listeners) listener(progressPath);
+  }
 
   const level = (u) => (u ? u.used / u.free : 0);
   const tone = (u) => (level(u) >= FULL ? "bad" : level(u) >= WARN ? "warn" : "");
@@ -438,7 +443,7 @@ const Cloud = (() => {
   async function share(clip, range) {
     if (jobs.has(clip.path)) return invoke("cancel_share");
     jobs.set(clip.path, { stage: "converting", progress: 0 });
-    changed();
+    changed(clip.path);
     try {
       const url = await invoke("share_clip", { path: clip.path, start: range?.start ?? null, end: range?.end ?? null });
       toast(`Link copied: ${url}`);
@@ -446,7 +451,7 @@ const Cloud = (() => {
       if (String(err) !== "Cancelled.") toast(String(err), true);
     } finally {
       jobs.delete(clip.path);
-      changed();
+      changed(clip.path);
     }
   }
 
@@ -458,11 +463,7 @@ const Cloud = (() => {
   }
 
   function onChange(f) {
-    const previous = changed;
-    changed = () => {
-      previous();
-      f();
-    };
+    listeners.add(f);
   }
 
   document.addEventListener("click", async (e) => {
@@ -496,14 +497,16 @@ const Cloud = (() => {
     const job = e.payload;
     if (active(job)) jobs.set(job.path, job);
     else jobs.delete(job.path);
-    changed();
+    changed(job.path);
   });
   listen("share-usage", (e) => set(e.payload));
   // A link from the save and copy link key or button, which no page asked for itself.
   listen("link-copied", (e) => toast(`Link copied: ${e.payload}`));
   invoke("share_jobs").then((list) => {
-    list.filter(active).forEach((j) => jobs.set(j.path, j));
-    changed();
+    for (const j of list.filter(active)) {
+      if (!jobs.has(j.path)) jobs.set(j.path, j);
+      changed(j.path);
+    }
   });
 
   return { load, follow, ring, bars, linkRows, linkFor, source, share, label, onChange, left, usage: () => usage, tone };
@@ -547,8 +550,8 @@ const Gallery = (() => {
       if (game && c.game !== game) return false;
       if (kind === "starred" ? !c.starred : kind === "unfinished" ? !c.unfinished : kind !== "all" && c.kind !== kind) return false;
       if (!words.length) return true;
-      const text = `${c.game} ${c.name}`.toLowerCase();
-      return words.every((word) => text.includes(word));
+      c.searchText ??= `${c.game} ${c.name}`.toLowerCase();
+      return words.every((word) => c.searchText.includes(word));
     });
     if (order === "oldest") list.reverse();
     if (order === "largest") list.sort((a, b) => b.bytes - a.bytes);
@@ -625,6 +628,10 @@ const Gallery = (() => {
     });
     input?.addEventListener("keydown", (e) => {
       if (e.isComposing) return;
+      if (e.key === "ArrowDown" && results.length) {
+        e.preventDefault();
+        grid.focus(0);
+      }
       if (e.key === "Enter" && results.length) {
         input.blur();
         show(0);
@@ -732,8 +739,9 @@ const Gallery = (() => {
       const [w, h] = [video.videoWidth * scale, video.videoHeight * scale];
       canvas.getContext("2d").drawImage(video, (THUMB_WIDTH - w) / 2, (THUMB_HEIGHT - h) / 2, w, h);
       const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.72));
-      const jpeg = [...new Uint8Array(await blob.arrayBuffer())];
-      const thumb = await invoke("save_thumb", { key: clip.key, seconds, jpeg });
+      // Send the JPEG as bytes so the WebView needn't serialize every pixel byte as a JSON number.
+      const headers = { "x-tape-key": clip.key, "x-tape-ms": String(Math.floor(seconds * 1000)) };
+      const thumb = await invoke("save_thumb", await blob.arrayBuffer(), { headers });
       return { thumb, seconds };
     } finally {
       video.removeAttribute("src");
@@ -794,6 +802,39 @@ const Gallery = (() => {
       box.querySelector(".game-pick").innerHTML = gameOptions().map(([v, label]) => `<option value="${esc(v)}">${esc(label)}</option>`).join("");
       renderList();
       resync();
+      checkRecordings(clips);
+    }
+  }
+
+  // Show the list before opening any videos to look for interrupted recordings.
+  // Small batches make the newest results available first and let a reload take over.
+  async function checkRecordings(source) {
+    const pending = source.filter((c) => c.unfinished === null);
+    for (let i = 0; i < pending.length; i += 128) {
+      if (asleep) return;
+      const batch = pending.slice(i, i + 128);
+      let found;
+      try {
+        found = new Set(await invoke("check_recordings", { keys: batch.map((c) => c.key) }));
+      } catch (err) {
+        if (clips === source) toast(`Couldn't check recordings. ${err}`, true);
+        return;
+      }
+      if (clips !== source || reload) return;
+      for (const c of batch) {
+        c.unfinished = found.has(c.key);
+        if (!c.unfinished) continue;
+        if (c === playing()) renderRepair(c);
+        if (kind !== "unfinished") renderThumb(c);
+      }
+      if (found.size) {
+        const button = box.querySelector('[data-kind="unfinished"]');
+        if (button) button.hidden = false;
+        if (kind === "unfinished") {
+          renderList();
+          resync();
+        }
+      }
     }
   }
 
@@ -845,15 +886,23 @@ const Gallery = (() => {
     const custom = customName(clip);
     $("player-info").innerHTML = `<div class="player-title" title="${esc(clip.name)}">${esc(custom || clip.game)}<span class="player-name">${esc(custom ? clip.game : stem(clip).replace(clip.game, "").trim())}</span></div>
       <div class="player-meta">${when(clip.modified)} · ${bytes(clip.bytes)}${clip.seconds != null ? ` · ${clock(clip.seconds)}` : ""}</div>`;
+    renderStar(clip);
+    renderRepair(clip);
+    renderNav();
+    renderShare();
+  }
+
+  function renderStar(clip) {
     const star = $("player-star");
     star.classList.toggle("on", !!clip.starred);
     star.title = clip.starred ? "Starred. Click to unstar." : "Star: keeps it under Starred";
     star.setAttribute("aria-pressed", !!clip.starred);
+  }
+
+  function renderRepair(clip) {
     // An unfinished recording can't be trimmed until it's repaired.
     $("player-trim-btn").hidden = !!clip.unfinished;
     $("player-repair").hidden = !clip.unfinished;
-    renderNav();
-    renderShare();
   }
 
   function renderNav() {
@@ -882,7 +931,11 @@ const Gallery = (() => {
     button.title = Cloud.linkFor(Cloud.source(clip, range)) ? "This part is already shared: copies the same link" : "Uploads just this part, with the mic mixed in, and copies a link. Nothing is saved here.";
   }
 
-  Cloud.onChange(() => {
+  Cloud.onChange((progressPath) => {
+    if (progressPath) {
+      if (progressPath === currentPath) renderShare();
+      return;
+    }
     renderShare();
     if (box) box.querySelector(".gallery-cloud").innerHTML = cloudChip();
     // Badges only; a full redraw would restart thumbnails that are loading.
@@ -931,11 +984,36 @@ const Gallery = (() => {
     if ($("player-rename")) return cancelRename(), true;
     if (!$("player-menu").hidden) return closeMenu(), true;
     if (trim) return closeTrim(), true;
-    if (isOpen()) return stop(), true;
+    if (isOpen()) {
+      const at = index();
+      stop();
+      if (options.browse) grid.focus(at);
+      return true;
+    }
     return false;
   }
 
   // ---------- star, rename, delete ----------
+
+  // Both windows see the change. Only the Starred filter needs a new result list.
+  function setStar(path, on) {
+    const clip = byPath.get(path);
+    if (!clip || clip.starred === on) return;
+    clip.starred = on;
+    if (clip === playing()) renderStar(clip);
+    if (kind === "starred") {
+      renderList();
+      if (isOpen()) renderNav();
+    } else {
+      renderThumb(clip);
+    }
+  }
+
+  listen("clip-star", ({ payload: [path, on] }) => {
+    if (asleep) return;
+    if (loading) reload = true;
+    setStar(path, on);
+  });
 
   async function toggleStar() {
     const clip = playing();
@@ -943,10 +1021,7 @@ const Gallery = (() => {
     const on = !clip.starred;
     try {
       await invoke("star_clip", { path: clip.path, on });
-      const updated = byPath.get(clip.path);
-      if (updated?.key === clip.key) updated.starred = on;
-      renderList();
-      resync();
+      if (byPath.get(clip.path)?.key === clip.key) setStar(clip.path, on);
     } catch (err) {
       toast(String(err), true);
     }

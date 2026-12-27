@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde::Serialize;
 use tape_core::ipc::{Command, Probe, Status};
 use tape_core::settings::Settings;
+use tauri::ipc::{InvokeBody, Request};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
@@ -24,7 +25,7 @@ const UI_TEST: &str = "TAPE_UI_TEST";
 /// It normally takes about 20 seconds.
 const SELF_TEST_LIMIT: Duration = Duration::from_secs(90);
 
-const MAX_THUMBNAIL: usize = 2 << 20;
+pub(crate) const MAX_THUMBNAIL: usize = 2 << 20;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,19 +65,25 @@ pub(crate) fn thumbnail_key(path: &Path, bytes: u64, modified: u64) -> String {
     format!("{key:016x}")
 }
 
-/// Thumbnails by key. Each file is called <key>_<duration in ms>.jpg, so finding them also gives
-/// every clip's length without opening it.
+/// Each thumbnail is called <key>_<duration in ms>.jpg. Renaming or sharing a single
+/// clip can stop at the matching file without building an index of the whole gallery.
+fn images<'a>(dir: &Path, wanted: Option<&'a str>) -> impl Iterator<Item = (String, (PathBuf, f64))> + 'a {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(move |entry| {
+        let name = entry.file_name();
+        let (key, millis) = name.to_str()?.strip_suffix(".jpg")?.split_once('_')?;
+        if wanted.is_some_and(|s| s != key) || !entry.file_type().ok()?.is_file() {
+            return None;
+        }
+        Some((key.to_owned(), (entry.path(), millis.parse::<u64>().ok()? as f64 / 1000.0)))
+    })
+}
+
 pub(crate) fn thumbnails(dir: &Path) -> HashMap<String, (PathBuf, f64)> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return HashMap::new() };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let stem = path.file_stem()?.to_str()?;
-            let (key, millis) = stem.split_once('_')?;
-            Some((key.to_string(), (path.clone(), millis.parse::<f64>().ok()? / 1000.0)))
-        })
-        .collect()
+    images(dir, None).collect()
+}
+
+pub(crate) fn thumbnail(dir: &Path, key: &str) -> Option<(PathBuf, f64)> {
+    images(dir, Some(key)).next().map(|(_, image)| image)
 }
 
 /// The key the gallery gives a file, which the share server keeps to match links to clips.
@@ -96,16 +103,36 @@ pub fn allow_media(app: &AppHandle) {
     }
 }
 
-/// `key` comes from the webview, so it has to look like one before it goes in a path.
-#[tauri::command]
-pub fn save_thumb(app: AppHandle, key: String, seconds: f64, jpeg: Vec<u8>) -> Option<String> {
-    if key.is_empty() || !key.chars().all(|c| c.is_ascii_hexdigit()) || jpeg.len() > MAX_THUMBNAIL {
+/// The WebView supplies both parts of the filename. Only accept a clip key and a duration.
+fn thumbnail_data(key: &str, millis: &str, body: &InvokeBody) -> Option<(String, Vec<u8>)> {
+    if key.len() != 16 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    let shared = app.state::<Shared>();
-    let path = shared.thumbnails.join(format!("{key}_{}.jpg", (seconds * 1000.0) as u64));
-    std::fs::write(&path, jpeg).ok()?;
-    Some(path.display().to_string())
+    let millis = millis.parse::<u64>().ok()?;
+    let jpeg = match body {
+        InvokeBody::Raw(bytes) if !bytes.is_empty() && bytes.len() <= MAX_THUMBNAIL => bytes.clone(),
+        // Tauri's postMessage fallback serializes the buffer as an array.
+        InvokeBody::Json(serde_json::Value::Array(items)) if !items.is_empty() && items.len() <= MAX_THUMBNAIL => {
+            items.iter().map(|v| u8::try_from(v.as_u64()?).ok()).collect::<Option<Vec<_>>>()?
+        }
+        _ => return None,
+    };
+    Some((format!("{key}_{millis}.jpg"), jpeg))
+}
+
+#[tauri::command]
+pub async fn save_thumb(app: AppHandle, request: Request<'_>) -> Result<Option<String>, String> {
+    let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let Some((name, jpeg)) = thumbnail_data(header("x-tape-key"), header("x-tape-ms"), request.body()) else {
+        return Ok(None);
+    };
+    let path = app.state::<Shared>().thumbnails.join(name);
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::write(&path, jpeg).ok()?;
+        Some(path.display().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Each look walks every process, and the view is asked for on every change.
@@ -506,6 +533,20 @@ mod tests {
         assert!(!within(&folder, &folder.join("one").join("two").join("a.mp4")));
         assert!(!within(&folder, &folder));
         assert!(!within(&folder, &folder.with_file_name("Other").join("a.mp4")));
+    }
+
+    #[test]
+    fn binary_thumbnail_and_fallback_use_the_same_bounded_cache_name() {
+        let key = "0123456789abcdef";
+        let raw = InvokeBody::Raw(vec![255, 216, 0, 255, 217]);
+        let json = InvokeBody::Json(serde_json::json!([255, 216, 0, 255, 217]));
+        let saved = thumbnail_data(key, "1432", &raw).unwrap();
+        assert_eq!(saved.0, "0123456789abcdef_1432.jpg");
+        assert_eq!(saved, thumbnail_data(key, "1432", &json).unwrap());
+        assert!(thumbnail_data("../name", "0", &raw).is_none());
+        assert!(thumbnail_data(key, "0/file", &raw).is_none());
+        assert!(thumbnail_data(key, "0", &InvokeBody::Json(serde_json::json!([256]))).is_none());
+        assert!(thumbnail_data(key, "0", &InvokeBody::Raw(vec![0; MAX_THUMBNAIL + 1])).is_none());
     }
 
     #[test]

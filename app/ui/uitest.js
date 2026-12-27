@@ -79,6 +79,9 @@
     const recent = await invoke("recent");
     check(recent.games.includes("Test Game"), "missing game folder");
     check(recent.clips.length === 3 && recent.clips.every((c, i) => paths()[i] === c.path), "recent order");
+    const keys = (await invoke("clips")).map((c) => c.key);
+    check((await invoke("check_recordings", { keys })).length === 0, "finished files marked for repair");
+    check((await invoke("clips")).every((c) => c.unfinished === false), "recording checks did not finish");
     const search = $("clip-search");
     search.value = "TEST renamed";
     search.dispatchEvent(new Event("input"));

@@ -2,8 +2,7 @@
 //! starring.
 //! Every path comes from the webview, so each is checked to be a video in the clips folder first.
 
-use std::collections::BTreeSet;
-use std::ffi::OsStr;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -43,18 +42,27 @@ impl Stars {
 /// folder can come in two spellings: the engine's has the game's name, the gallery's the one the
 /// folder was made with. Matching a little more than Windows would is fine, since this is for
 /// leaving files alone.
-pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
-    a.components().map(|c| folded(c.as_os_str())).eq(b.components().map(|c| folded(c.as_os_str())))
-}
-
 #[cfg(windows)]
-fn folded(part: &OsStr) -> String {
-    part.to_string_lossy().chars().flat_map(char::to_uppercase).collect()
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    // Almost every gallery entry differs from the active recording at the filename.
+    let mut b = b.components().rev();
+    for part in a.components().rev() {
+        let Some(other) = b.next() else { return false };
+        let (x, y) = (part.as_os_str(), other.as_os_str());
+        if x.eq_ignore_ascii_case(y) {
+            continue;
+        }
+        if x.is_ascii() && y.is_ascii() || !x.to_string_lossy().chars().flat_map(char::to_uppercase)
+            .eq(y.to_string_lossy().chars().flat_map(char::to_uppercase)) {
+            return false;
+        }
+    }
+    b.next().is_none()
 }
 
 #[cfg(not(windows))]
-fn folded(part: &OsStr) -> &OsStr {
-    part
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    a == b
 }
 
 /// A finished video in the clips folder, not the recording still being written.
@@ -77,7 +85,7 @@ fn check(app: &AppHandle, path: &str) -> Result<PathBuf, String> {
 
 fn thumbnail_of(app: &AppHandle, path: &Path) -> Option<(PathBuf, f64)> {
     let key = clip_key(path)?;
-    thumbnails(&app.state::<Shared>().thumbnails).remove(&key)
+    crate::commands::thumbnail(&app.state::<Shared>().thumbnails, &key)
 }
 
 #[tauri::command]
@@ -224,11 +232,18 @@ fn is_share_copy(name: &str) -> bool {
 /// Deletes the files directly in `dir` whose name is `ours` and which nothing has written to for `age`.
 fn remove_leftovers(dir: &Path, ours: fn(&str) -> bool, age: Duration) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let Ok(meta) = entry.metadata() else { continue };
-        let old = meta.modified().is_ok_and(|t| t.elapsed().is_ok_and(|e| e >= age));
-        if meta.is_file() && old && ours(&entry.file_name().to_string_lossy()) {
-            let _ = std::fs::remove_file(entry.path());
-        }
+        remove_leftover(&entry, ours, age);
+    }
+}
+
+fn remove_leftover(entry: &std::fs::DirEntry, ours: fn(&str) -> bool, age: Duration) {
+    if !ours(&entry.file_name().to_string_lossy()) {
+        return;
+    }
+    let Ok(meta) = entry.metadata() else { return };
+    let old = meta.modified().is_ok_and(|t| t.elapsed().is_ok_and(|e| e >= age));
+    if meta.is_file() && old {
+        let _ = std::fs::remove_file(entry.path());
     }
 }
 
@@ -241,16 +256,12 @@ pub fn prune(app: &AppHandle) {
     }
     let shared = app.state::<Shared>();
     let folder = shared.folder();
-    if !folder.is_dir() {
+    let (library, complete) = crate::catalog::scan_with(&folder, |entry| remove_leftover(entry, is_unfinished_write, LEFTOVER_AGE));
+    if !complete {
+        // A permission error or missing drive is no evidence that old clips are gone.
         return;
     }
-    remove_leftovers(&folder, is_unfinished_write, LEFTOVER_AGE);
-    for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
-        if entry.path().is_dir() {
-            remove_leftovers(&entry.path(), is_unfinished_write, LEFTOVER_AGE);
-        }
-    }
-    let keys: BTreeSet<String> = crate::catalog::scan(&folder).keys().collect();
+    let keys: HashSet<String> = library.keys().collect();
     // Not one the gallery may be writing for a clip saved since the list above was made.
     let fresh = |path: &Path| {
         std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().map_or(true, |age| age < THUMBNAIL_GRACE))
@@ -263,11 +274,13 @@ pub fn prune(app: &AppHandle) {
     let stars = app.state::<Stars>();
     let gone = |star: &String| {
         let path = Path::new(star);
-        !path.exists() && (path.starts_with(&folder) || path.parent().is_some_and(Path::is_dir))
+        matches!(path.try_exists(), Ok(false)) && (path.starts_with(&folder) || path.parent().is_some_and(Path::is_dir))
     };
-    let any_gone = stars.0.lock().unwrap().value.iter().any(gone);
-    if any_gone {
-        stars.change(|s| s.retain(|star| !gone(star)));
+    // Checking a drive can take seconds. Don't keep the gallery waiting for the stars lock.
+    let paths = stars.0.lock().unwrap().value.clone();
+    let missing: HashSet<_> = paths.into_iter().filter(gone).collect();
+    if !missing.is_empty() {
+        stars.change(|s| s.retain(|star| !missing.contains(star)));
     }
 }
 
@@ -276,11 +289,12 @@ pub fn star_clip(app: AppHandle, path: String, on: bool) -> Result<(), String> {
     check(&app, &path)?;
     app.state::<Stars>().change(|s| {
         if on {
-            s.insert(path);
+            s.insert(path.clone());
         } else {
             s.remove(&path);
         }
     });
+    let _ = app.emit("clip-star", (&path, on));
     Ok(())
 }
 

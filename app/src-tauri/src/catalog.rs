@@ -50,41 +50,107 @@ pub struct ClipFile {
     thumb: Option<PathBuf>,
     seconds: Option<f64>,
     starred: bool,
-    unfinished: bool,
+    /// None until the MP4 header has been checked. The gallery can already draw the tile.
+    unfinished: Option<bool>,
+}
+
+enum Check {
+    Pending(PathBuf),
+    Done(bool),
 }
 
 /// Only the most recent gallery scan is retained. The key includes the path, file size and
 /// modification time, so replacing or repairing a recording causes a new check.
 #[derive(Default)]
-pub struct Recordings(Mutex<HashMap<String, bool>>);
+pub struct Recordings {
+    entries: Mutex<HashMap<String, Check>>,
+    // Two windows can ask about the same recordings. Only serialize the header reads.
+    checking: Mutex<()>,
+}
+
+impl Recordings {
+    /// Return just the unfinished keys. Never open a path supplied by the WebView.
+    fn check(&self, keys: Vec<String>, probe: impl Fn(&Path) -> std::io::Result<bool>) -> Vec<String> {
+        let _reading = self.checking.lock().unwrap();
+        let mut unfinished = Vec::new();
+        for key in keys {
+            let file = match self.entries.lock().unwrap().get(&key) {
+                Some(Check::Pending(path)) => path.clone(),
+                Some(Check::Done(true)) => {
+                    unfinished.push(key);
+                    continue;
+                }
+                _ => continue,
+            };
+            // Browsing and refreshing the library can continue even if the drive sleeps.
+            let Ok(value) = probe(&file) else { continue };
+            if let Some(check) = self.entries.lock().unwrap().get_mut(&key) {
+                *check = Check::Done(value);
+                if value {
+                    unfinished.push(key);
+                }
+            }
+        }
+        unfinished
+    }
+}
 
 /// Visit the root and one level of game folders. On Windows the directory entries already
 /// contain the file type, length and modification time. Avoid another lookup for each path.
-pub fn scan(folder: &Path) -> Recent {
+fn scan(folder: &Path) -> Recent {
+    scan_with(folder, |_| {}).0
+}
+
+/// Startup also checks for interrupted writes during this pass. A partial list is
+/// useful for browsing, but unsafe for deciding which cached thumbnails to remove.
+pub fn scan_with(folder: &Path, other: impl Fn(&std::fs::DirEntry)) -> (Recent, bool) {
     let mut library = Recent { games: Vec::new(), clips: Vec::new() };
-    library.read(folder, None);
-    library
+    let complete = library.read(folder, None, &other);
+    (library, complete)
 }
 
 impl Recent {
-    fn read(&mut self, folder: &Path, game: Option<&str>) {
-        let Ok(entries) = std::fs::read_dir(folder) else { return };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else { continue };
+    fn read(&mut self, folder: &Path, game: Option<&str>, other: &impl Fn(&std::fs::DirEntry)) -> bool {
+        let Ok(entries) = std::fs::read_dir(folder) else { return false };
+        let mut complete = true;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                complete = false;
+                continue;
+            };
+            let Ok(kind) = entry.file_type() else {
+                complete = false;
+                continue;
+            };
             if kind.is_dir() && game.is_none() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                self.read(&entry.path(), Some(&name));
+                complete &= self.read(&entry.path(), Some(&name), other);
                 if name != tape_core::game::DESKTOP {
                     self.games.push(name);
                 }
                 continue;
             }
-            if !kind.is_file() || !is_mp4(Path::new(&entry.file_name())) {
+            if !kind.is_file() {
                 continue;
             }
-            let Ok(meta) = entry.metadata() else { continue };
-            let Some(modified) = meta.modified().ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok()) else { continue };
+            if !is_mp4(Path::new(&entry.file_name())) {
+                other(&entry);
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                complete = false;
+                continue;
+            };
+            let Some(modified) = meta.modified().ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok()) else {
+                complete = false;
+                continue;
+            };
             let path = entry.path();
+            if path.to_str().is_none() {
+                // One path that can't cross the JSON bridge mustn't hide the whole list.
+                complete = false;
+                continue;
+            }
             let replay =
                 path.file_stem().and_then(|s| Path::new(s).extension()).is_some_and(|x| x.eq_ignore_ascii_case("dvr"));
             self.clips.push(Video {
@@ -95,6 +161,7 @@ impl Recent {
                 modified: modified.as_millis() as u64,
             });
         }
+        complete
     }
 
     pub fn keys(&self) -> impl Iterator<Item = String> + '_ {
@@ -121,25 +188,26 @@ impl Recent {
         cache: &Recordings,
         images: &Path,
         starred: impl Fn(&str) -> bool,
-        probe: impl Fn(&Path) -> std::io::Result<bool>,
     ) -> Vec<ClipFile> {
         self.order(None);
         let mut known = thumbnails(images);
-        // Only gallery requests share this lock. A second window can reuse the first one's
-        // results even when they open at the same time.
-        let mut previous = cache.0.lock().unwrap();
+        let mut previous = cache.entries.lock().unwrap();
         let mut checked = HashMap::with_capacity(previous.len());
         let mut clips = Vec::with_capacity(self.clips.len());
         for video in self.clips {
             let key = video.key();
             let (thumb, seconds) = known.remove(&key).unzip();
-            let mut unfinished = false;
-            if video.kind == "recording" {
-                if let Some(value) = previous.get(&key).copied().or_else(|| probe(&video.path).ok()) {
-                    checked.insert(key.clone(), value);
-                    unfinished = value;
-                }
-            }
+            let unfinished = if video.kind == "recording" {
+                let check = previous.remove(&key).unwrap_or_else(|| Check::Pending(video.path.clone()));
+                let value = match check {
+                    Check::Done(value) => Some(value),
+                    Check::Pending(_) => None,
+                };
+                checked.insert(key.clone(), check);
+                value
+            } else {
+                Some(false)
+            };
             clips.push(ClipFile {
                 name: video.path.file_name().unwrap().to_string_lossy().into_owned(),
                 starred: starred(&video.path.to_string_lossy()),
@@ -176,12 +244,16 @@ pub async fn clips(app: AppHandle) -> Result<Vec<ClipFile>, String> {
         let mut library = scan(&shared.folder());
         library.visible(&shared.status);
         let stars = app.state::<Stars>();
-        library.gallery(
-            &app.state::<Recordings>(),
-            &shared.thumbnails,
-            |s| stars.has(s),
-            tape_core::mp4::repair::try_unfinished,
-        )
+        library.gallery(&app.state::<Recordings>(), &shared.thumbnails, |s| stars.has(s))
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn check_recordings(app: AppHandle, keys: Vec<String>) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<Recordings>().check(keys, tape_core::mp4::repair::try_unfinished)
     })
     .await
     .map_err(|e| e.to_string())
@@ -250,6 +322,19 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_sees_other_files_in_the_same_walk_and_detects_a_missing_drive() {
+        let dir = Fixture::new("cleanup");
+        dir.video("Game/movie.mp4", 3);
+        dir.video("Game/clip.DVR.part", 1);
+        dir.video("clip.trim.tmp", 2);
+        let count = Cell::new(0);
+        let (list, complete) = scan_with(&dir.0, |_| count.set(count.get() + 1));
+        assert!(complete);
+        assert_eq!((list.clips.len(), count.get()), (1, 2));
+        assert!(!scan_with(&dir.0.join("missing"), |_| {}).1);
+    }
+
+    #[test]
     fn only_changed_recordings_need_another_header_read() {
         let dir = Fixture::new("cache");
         let video = dir.video("Game/movie.mp4", 3);
@@ -258,28 +343,28 @@ mod tests {
         fs::create_dir(&images).unwrap();
         let cache = Recordings::default();
         let calls = Cell::new(0);
-        let load = |star| {
-            scan(&dir.0).gallery(
-                &cache,
-                &images,
-                |_| star,
-                |p| {
-                    assert_eq!(p, video);
-                    calls.set(calls.get() + 1);
-                    Ok(fs::metadata(p)?.len() == 0)
-                },
-            )
+        let load = |star| scan(&dir.0).gallery(&cache, &images, |_| star);
+        let probe = |p: &Path| {
+            assert_eq!(p, video);
+            calls.set(calls.get() + 1);
+            Ok(fs::metadata(p)?.len() == 0)
         };
         let first = load(false);
         assert_eq!(first.len(), 2);
-        assert!(first[0].unfinished);
+        assert_eq!(first[0].unfinished, None);
+        assert_eq!(first[1].unfinished, Some(false));
         assert!(first[0].thumb.is_none());
         assert!(!first[0].starred);
         assert_eq!(first[0].key, crate::commands::clip_key(&video).unwrap());
+        let keys = vec![first[0].key.clone(), first[1].key.clone(), "unknown".into()];
+        for _ in 0..2 {
+            assert_eq!(cache.check(keys.clone(), probe), [first[0].key.clone()]);
+        }
         let thumb = images.join(format!("{}_4550.jpg", first[0].key));
         fs::write(&thumb, b"test").unwrap();
         let again = load(true);
         assert_eq!(calls.get(), 1);
+        assert_eq!(again[0].unfinished, Some(true));
         assert_eq!(again[0].thumb.as_ref(), Some(&thumb));
         assert_eq!(again[0].seconds, Some(4.55));
         assert!(again[0].starred);
@@ -290,13 +375,16 @@ mod tests {
         assert_eq!(json["kind"], "recording");
         fs::write(&video, b"repaired").unwrap();
         let updated = load(false);
-        assert_eq!(calls.get(), 2);
-        assert!(!updated[0].unfinished);
+        assert_eq!(updated[0].unfinished, None);
         assert!(updated[0].thumb.is_none());
         assert_ne!(first[0].key, updated[0].key);
+        assert!(cache.check(keys, probe).is_empty());
+        assert!(cache.check(vec![updated[0].key.clone()], probe).is_empty());
+        assert_eq!(calls.get(), 2);
+        assert_eq!(load(false)[0].unfinished, Some(false));
         fs::remove_file(&video).unwrap();
         assert_eq!(load(false).len(), 1);
-        assert!(cache.0.lock().unwrap().is_empty());
+        assert!(cache.entries.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -304,11 +392,28 @@ mod tests {
         let dir = Fixture::new("locked");
         dir.video("movie.mp4", 4);
         let cache = Recordings::default();
-        let first =
-            scan(&dir.0).gallery(&cache, &dir.0, |_| false, |_| Err(std::io::ErrorKind::PermissionDenied.into()));
-        assert!(!first[0].unfinished);
-        assert!(cache.0.lock().unwrap().is_empty());
-        let next = scan(&dir.0).gallery(&cache, &dir.0, |_| false, |_| Ok(true));
-        assert!(next[0].unfinished);
+        let load = || scan(&dir.0).gallery(&cache, &dir.0, |_| false);
+        let keys = vec![load()[0].key.clone()];
+        assert!(cache.check(keys.clone(), |_| Err(std::io::ErrorKind::PermissionDenied.into())).is_empty());
+        assert_eq!(load()[0].unfinished, None);
+        assert_eq!(cache.check(keys.clone(), |_| Ok(true)), keys);
+        assert_eq!(load()[0].unfinished, Some(true));
+    }
+
+    #[test]
+    fn a_late_header_read_cannot_mark_a_replacement_as_unfinished() {
+        let dir = Fixture::new("late");
+        let file = dir.video("movie.mp4", 4);
+        let cache = Recordings::default();
+        let load = || scan(&dir.0).gallery(&cache, &dir.0, |_| false);
+        let key = load()[0].key.clone();
+        let result = cache.check(vec![key.clone()], |_| {
+            assert!(cache.entries.try_lock().is_ok(), "the gallery must not wait for a probe");
+            fs::write(&file, b"new movie").unwrap();
+            assert_ne!(load()[0].key, key);
+            Ok(true)
+        });
+        assert!(result.is_empty());
+        assert_eq!(load()[0].unfinished, None);
     }
 }

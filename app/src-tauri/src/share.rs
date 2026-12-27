@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
@@ -154,6 +155,19 @@ fn source_for(key: &str, range: Option<(f64, f64)>) -> String {
     }
 }
 
+/// The gallery JPEG may show a frame outside a selection. Only a whole-file share
+/// can use it as the optional chat preview.
+fn preview(dir: &Path, source: &str) -> Option<Vec<u8>> {
+    let (key, range) = split_source(source);
+    if !range.is_empty() {
+        return None;
+    }
+    let (path, _) = commands::thumbnail(dir, key)?;
+    let mut jpeg = Vec::new();
+    std::fs::File::open(path).ok()?.take(commands::MAX_THUMBNAIL as u64 + 1).read_to_end(&mut jpeg).ok()?;
+    (jpeg.len() <= commands::MAX_THUMBNAIL).then_some(jpeg)
+}
+
 /// Where a key ended up after any number of renames. A range after it comes along.
 fn latest(moved: &HashMap<String, String>, source: &str) -> String {
     let (key, range) = split_source(source);
@@ -290,18 +304,18 @@ async fn call(server: &Server, method: reqwest::Method, path: &str, body: Option
 }
 
 /// `call`, tried again after the waits in `RETRY_AFTER` when the failure may pass, and given up
-/// on as soon as the share is cancelled. `body` makes a fresh body for each try.
+/// on as soon as the share is cancelled. Each attempt shares the same immutable bytes.
 async fn call_retrying(
     server: &Server,
     method: reqwest::Method,
     path: &str,
-    body: impl Fn() -> Option<reqwest::Body>,
+    body: Option<Bytes>,
     timeout: Duration,
     cancel: &Cancel,
 ) -> Result<Value, String> {
     let mut waits = RETRY_AFTER.iter();
     loop {
-        let Some(result) = cancel.until(call(server, method.clone(), path, body(), timeout)).await else {
+        let Some(result) = cancel.until(call(server, method.clone(), path, body.clone().map(Into::into), timeout)).await else {
             return Err(CANCELLED.into());
         };
         match result {
@@ -391,6 +405,15 @@ fn convert(app: &AppHandle, input: &Path, output: &Path, range: Option<(f64, f64
     result
 }
 
+fn read_part<R: Read>(mut reader: R, size: usize) -> std::io::Result<(R, Bytes)> {
+    let mut chunk = Vec::with_capacity(size);
+    (&mut reader).take(size as u64).read_to_end(&mut chunk)?;
+    if chunk.len() != size {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "The converted clip was cut short."));
+    }
+    Ok((reader, chunk.into()))
+}
+
 /// Sends the file in the parts the server asked for, retrying each (see `call_retrying`).
 async fn upload(app: &AppHandle, server: &Server, path: &str, file: &Path, start: &Value, cancel: &Cancel) -> Result<(), String> {
     let id = start["id"].as_str().unwrap_or_default();
@@ -398,27 +421,33 @@ async fn upload(app: &AppHandle, server: &Server, path: &str, file: &Path, start
     // R2's smallest part is 5 MiB; past 100 MiB a bad answer could take more memory than it should.
     // Out of range, the server refuses the part and the share fails instead of tape.
     let part_bytes = start["partBytes"].as_u64().unwrap_or(20 << 20).clamp(5 << 20, 100 << 20) as usize;
-    let total = std::fs::metadata(file).map_err(|e| e.to_string())?.len().max(1);
     let mut reader = std::fs::File::open(file).map_err(|e| e.to_string())?;
+    let total = reader.metadata().map_err(|e| e.to_string())?.len();
+    if total == 0 {
+        return Err("The converted clip is empty.".into());
+    }
     let mut parts = Vec::new();
     let mut sent = 0u64;
     for number in 1.. {
-        let mut chunk = Vec::with_capacity(part_bytes);
-        (&mut reader).take(part_bytes as u64).read_to_end(&mut chunk).map_err(|e| e.to_string())?;
-        if chunk.is_empty() {
+        if sent == total {
             break;
         }
-        let size = chunk.len() as u64;
+        if cancel.is_set() {
+            return Err(CANCELLED.into());
+        }
+        let size = (total - sent).min(part_bytes as u64);
+        let (next, chunk) = tauri::async_runtime::spawn_blocking(move || read_part(reader, size as usize))
+            .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+        reader = next;
         let route = format!("/api/clips/{id}/parts/{number}?upload={upload}");
-        let body = || Some(chunk.clone().into());
-        let part = call_retrying(server, reqwest::Method::PUT, &route, body, Duration::from_secs(600), cancel).await?;
+        let part = call_retrying(server, reqwest::Method::PUT, &route, Some(chunk), Duration::from_secs(600), cancel).await?;
         parts.push(json!({ "part": part["part"], "etag": part["etag"] }));
         sent += size;
         set_job(app, job(path, "uploading", sent as f64 / total as f64));
     }
     let route = format!("/api/clips/{id}/complete?upload={upload}");
     let body = json!({ "parts": parts }).to_string();
-    call_retrying(server, reqwest::Method::POST, &route, || Some(body.clone().into()), Duration::from_secs(60), cancel).await?;
+    call_retrying(server, reqwest::Method::POST, &route, Some(body.into()), Duration::from_secs(60), cancel).await?;
     Ok(())
 }
 
@@ -497,9 +526,7 @@ async fn share(app: &AppHandle, path: &str, range: Option<(f64, f64)>, cancel: &
             let _ = call(&server, reqwest::Method::DELETE, &route, None, Duration::from_secs(20)).await;
             return Err(e);
         }
-        // The gallery's thumbnail, for the preview chat apps show. Optional.
-        let thumbs = commands::thumbnails(&app.state::<Shared>().thumbnails);
-        if let Some(jpeg) = thumbs.get(split_source(&key).0).and_then(|(p, _)| std::fs::read(p).ok()) {
+        if let Some(jpeg) = preview(&app.state::<Shared>().thumbnails, &key) {
             let _ = call(&server, reqwest::Method::PUT, &format!("/api/clips/{id}/thumb"), Some(jpeg.into()), Duration::from_secs(30)).await;
         }
         Ok(start["url"].as_str().unwrap_or_default().to_string())
@@ -770,15 +797,37 @@ mod tests {
     }
 
     #[test]
+    fn a_range_never_shares_a_frame_from_the_full_video() {
+        let dir = std::env::temp_dir().join(format!("tape-preview-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let key = "1234567890abcdef";
+        std::fs::write(dir.join(format!("{key}_10000.jpg")), b"full video frame").unwrap();
+        assert_eq!(preview(&dir, &source_for(key, None)).unwrap(), b"full video frame");
+        assert!(preview(&dir, &source_for(key, Some((6.0, 9.0)))).is_none());
+        assert!(preview(&dir, &source_for(key, Some((0.0, 0.5)))).is_none());
+        assert!(preview(&dir, "missing").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn upload_parts_keep_their_boundaries_and_reject_truncation() {
+        let (reader, first) = read_part(&b"abcde"[..], 3).unwrap();
+        let (reader, last) = read_part(reader, 2).unwrap();
+        assert_eq!(first, "abc");
+        assert_eq!(last, "de");
+        assert_eq!(read_part(reader, 1).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
     fn server_trouble_is_tried_again_and_a_refusal_is_not() {
         let (server, count) = server_answering(vec![503, 200]);
         let cancel = Cancel::default();
-        let got = run(call_retrying(&server, reqwest::Method::PUT, "/p", || None, Duration::from_secs(5), &cancel));
+        let got = run(call_retrying(&server, reqwest::Method::PUT, "/p", Some(Bytes::from_static(b"test")), Duration::from_secs(5), &cancel));
         assert_eq!(got.unwrap()["ok"], true);
         assert_eq!(count.load(Ordering::Relaxed), 2);
 
         let (server, count) = server_answering(vec![404, 200]);
-        let got = run(call_retrying(&server, reqwest::Method::PUT, "/p", || None, Duration::from_secs(5), &cancel));
+        let got = run(call_retrying(&server, reqwest::Method::PUT, "/p", None, Duration::from_secs(5), &cancel));
         assert!(got.is_err());
         assert_eq!(count.load(Ordering::Relaxed), 1);
     }
@@ -793,7 +842,7 @@ mod tests {
             canceller.cancel();
         });
         let began = Instant::now();
-        let got = run(call_retrying(&server, reqwest::Method::PUT, "/p", || None, Duration::from_secs(60), &cancel));
+        let got = run(call_retrying(&server, reqwest::Method::PUT, "/p", None, Duration::from_secs(60), &cancel));
         assert_eq!(got.unwrap_err(), CANCELLED);
         assert!(began.elapsed() < Duration::from_secs(5));
         // Already cancelled: nothing more is sent.

@@ -74,11 +74,12 @@
   // ?update=1 has a new version waiting.
   const upd = { current: "0.3.0", available: q.get("update") ? "0.3.1" : null, notes: q.get("update") ? "- Better things." : null, checking: false, checked: true, progress: null, error: null };
   const calls = [];
+  const checked = new Set();
   window.__mock = { emit, calls };
   window.__TAURI__ = {
     core: {
       convertFileSrc: (path) => path,
-      invoke: async (cmd, args) => {
+      invoke: async (cmd, args, options) => {
         calls.push(cmd);
         if (cmd === "view") {
           // What the engine reports for each monitor kept: Monitor 2 a little behind, as after a clip from it.
@@ -103,11 +104,19 @@
           return;
         }
         if (cmd === "recent") return structuredClone({ clips: view.clips.slice(0, 40), games: view.games });
-        if (cmd === "clips") return structuredClone(view.clips);
+        if (cmd === "clips") return structuredClone(view.clips.map((c) => ({
+          ...c, unfinished: c.kind === "recording" && !checked.has(c.key) ? null : !!c.unfinished,
+        })));
+        if (cmd === "check_recordings") {
+          for (const key of args.keys) checked.add(key);
+          return view.clips.filter((c) => c.unfinished && args.keys.includes(c.key)).map((c) => c.key);
+        }
         if (cmd === "save_thumb") {
-          const jpeg = new Blob([new Uint8Array(args.jpeg)], { type: "image/jpeg" });
+          const jpeg = new Blob([args], { type: "image/jpeg" });
           const thumb = URL.createObjectURL(jpeg);
-          Object.assign(view.clips.find((c) => c.key === args.key), { thumb, seconds: args.seconds });
+          const key = options.headers["x-tape-key"];
+          const seconds = Number(options.headers["x-tape-ms"]) / 1000;
+          Object.assign(view.clips.find((c) => c.key === key), { thumb, seconds });
           return thumb;
         }
         if (cmd === "repair_clip") {
@@ -137,6 +146,7 @@
         }
         if (cmd === "star_clip") {
           view.clips.find((x) => x.path === args.path).starred = args.on;
+          emit("clip-star", [args.path, args.on]);
           return;
         }
         if (cmd === "share_usage") return settings.shareServer ? structuredClone(usage) : null;

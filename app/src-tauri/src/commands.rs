@@ -16,38 +16,15 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::cue::{self, Cue};
 use crate::hotkeys;
-use crate::library::same_path;
 use crate::state::{self, Health, Shared};
 use crate::{overlay, supervisor, tray};
 
-const RECENT: usize = 40;
 /// Set by CI to run app/ui/uitest.js in a real WebView2. See the workflow.
 const UI_TEST: &str = "TAPE_UI_TEST";
 /// It normally takes about 20 seconds.
 const SELF_TEST_LIMIT: Duration = Duration::from_secs(90);
 
-/// Label for files directly in the clips folder, from before they were sorted by game.
-const UNSORTED: &str = "Other";
 const MAX_THUMBNAIL: usize = 2 << 20;
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClipFile {
-    pub(crate) path: String,
-    name: String,
-    game: String,
-    /// "clip" for instant replay, "recording" otherwise.
-    kind: &'static str,
-    bytes: u64,
-    modified: u64,
-    /// Names its thumbnail, which changes if the file does.
-    pub(crate) key: String,
-    thumb: Option<String>,
-    seconds: Option<f64>,
-    starred: bool,
-    /// A recording left in the fragmented layout by a crash, which the player offers to repair.
-    unfinished: bool,
-}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,9 +35,6 @@ pub struct View {
     health: Health,
     hotkey_errors: Vec<String>,
     folder: String,
-    /// Game folders in the clips folder, which the per-game settings offer to add.
-    games: Vec<String>,
-    clips: Vec<ClipFile>,
     autostart: bool,
     overlay_running: bool,
     replay_ram: u64,
@@ -70,7 +44,7 @@ pub struct View {
     ui_test: bool,
 }
 
-fn is_mp4(path: &Path) -> bool {
+pub(crate) fn is_mp4(path: &Path) -> bool {
     path.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4"))
 }
 
@@ -85,7 +59,7 @@ fn fnv1a(parts: &[&[u8]]) -> u64 {
     hash
 }
 
-fn thumbnail_key(path: &Path, bytes: u64, modified: u64) -> String {
+pub(crate) fn thumbnail_key(path: &Path, bytes: u64, modified: u64) -> String {
     let key = fnv1a(&[path.as_os_str().as_encoded_bytes(), &[0], &bytes.to_le_bytes(), &modified.to_le_bytes()]);
     format!("{key:016x}")
 }
@@ -105,68 +79,11 @@ pub(crate) fn thumbnails(dir: &Path) -> HashMap<String, (PathBuf, f64)> {
         .collect()
 }
 
-/// The key `add_clips` gives a file, which the share server keeps to match links to clips.
+/// The key the gallery gives a file, which the share server keeps to match links to clips.
 pub(crate) fn clip_key(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
     Some(thumbnail_key(path, meta.len(), modified))
-}
-
-fn add_clips(dir: &Path, game: &str, known: &HashMap<String, (PathBuf, f64)>, clips: &mut Vec<ClipFile>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else { continue };
-        let modified = meta.modified().ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok());
-        let (true, Some(modified)) = (is_mp4(&path), modified) else { continue };
-        let modified = modified.as_millis() as u64;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let key = thumbnail_key(&path, meta.len(), modified);
-        let thumb = known.get(&key);
-        clips.push(ClipFile {
-            kind: if name.to_lowercase().ends_with(".dvr.mp4") { "clip" } else { "recording" },
-            thumb: thumb.map(|(p, _)| p.display().to_string()),
-            seconds: thumb.map(|(_, s)| *s),
-            path: path.display().to_string(),
-            starred: false,
-            unfinished: false,
-            game: game.to_string(),
-            bytes: meta.len(),
-            modified,
-            name,
-            key,
-        });
-    }
-}
-
-/// Everything saved, newest first: the clips folder and one level of game folders. Skips the
-/// recording in progress, which isn't a finished video yet.
-pub(crate) fn all_clips(app: &AppHandle) -> Vec<ClipFile> {
-    let shared = app.state::<Shared>();
-    let stars = app.state::<crate::library::Stars>();
-    let folder = shared.folder();
-    let known = thumbnails(&shared.thumbnails);
-    let mut clips = Vec::new();
-    add_clips(&folder, UNSORTED, &known, &mut clips);
-    for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
-        if entry.path().is_dir() {
-            add_clips(&entry.path(), &entry.file_name().to_string_lossy(), &known, &mut clips);
-        }
-    }
-    let (writing, finishing) = {
-        let status = shared.status.lock().unwrap();
-        (status.recording_path.clone(), status.finishing.clone())
-    };
-    // Shown once the engine says they're finished (the gallery reloads on Saved).
-    let busy: Vec<&Path> = writing.iter().chain(&finishing).map(Path::new).collect();
-    clips.retain(|c| !busy.iter().any(|b| same_path(b, Path::new(&c.path))));
-    for c in &mut clips {
-        c.starred = stars.has(&c.path);
-        // Only recordings are ever written in fragments; clips go to disk in one piece.
-        c.unfinished = c.kind == "recording" && tape_core::mp4::repair::unfinished(Path::new(&c.path));
-    }
-    clips.sort_by_key(|c| std::cmp::Reverse(c.modified));
-    clips
 }
 
 /// Lets the player and thumbnails read these, and nothing else on disk.
@@ -177,11 +94,6 @@ pub fn allow_media(app: &AppHandle) {
         let _ = std::fs::create_dir_all(&dir);
         let _ = scope.allow_directory(&dir, true);
     }
-}
-
-#[tauri::command]
-pub fn clips(app: AppHandle) -> Vec<ClipFile> {
-    all_clips(&app)
 }
 
 /// `key` comes from the webview, so it has to look like one before it goes in a path.
@@ -249,17 +161,6 @@ pub fn view(app: AppHandle) -> View {
     let shared = app.state::<Shared>();
     let settings = shared.settings.lock().unwrap().clone();
     let folder = shared.folder();
-    let mut clips = all_clips(&app);
-    clips.truncate(RECENT);
-    let mut games: Vec<String> = std::fs::read_dir(&folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|name| name != tape_core::game::DESKTOP)
-        .collect();
-    games.sort_by_key(|name| name.to_lowercase());
     // Each lock on its own: a guard taken inside the struct expression lives to the end of the
     // statement, so every one would be held through the autostart and process checks below.
     let probe = shared.probe.lock().unwrap().clone();
@@ -273,8 +174,6 @@ pub fn view(app: AppHandle) -> View {
         probe,
         health,
         hotkey_errors,
-        clips,
-        games,
         folder: folder.display().to_string(),
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
         overlay_running: overlay_running(),

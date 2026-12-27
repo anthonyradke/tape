@@ -102,6 +102,7 @@
           }
           return;
         }
+        if (cmd === "recent") return structuredClone({ clips: view.clips.slice(0, 40), games: view.games });
         if (cmd === "clips") return structuredClone(view.clips);
         if (cmd === "save_thumb") {
           const jpeg = new Blob([new Uint8Array(args.jpeg)], { type: "image/jpeg" });

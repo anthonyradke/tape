@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod catalog;
 mod commands;
 mod cue;
 mod hotkeys;
@@ -87,6 +88,7 @@ fn main() {
             app.manage(shared);
             app.manage(share::Shares::load(handle));
             app.manage(library::Stars::load(handle));
+            app.manage(catalog::Recordings::default());
             commands::allow_media(handle);
             if first_run {
                 // Replay is only useful if it's already running when something happens.
@@ -139,7 +141,8 @@ fn main() {
             update::update_state,
             update::check_update,
             update::install_update,
-            commands::clips,
+            catalog::recent,
+            catalog::clips,
             commands::save_thumb,
             commands::hide_overlay,
             commands::overlay_player,

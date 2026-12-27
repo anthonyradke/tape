@@ -115,25 +115,26 @@ fn has_mvex(file: &mut File, top: &Top) -> io::Result<bool> {
 }
 
 /// True for a file still in the fragmented layout: a recording that was never finished, which
-/// trim refuses and `repair` can finish. Cheap enough to ask of every file in the gallery: it
-/// reads a few box headers.
+/// trim refuses and `repair` can finish.
 pub fn unfinished(path: &Path) -> bool {
-    let check = || -> io::Result<bool> {
-        let mut file = File::open(path)?;
-        let len = file.metadata()?.len();
-        let boxes = scan(&mut file, len, LOOK_AHEAD)?;
-        if boxes.iter().any(|b| &b.kind == b"moof") {
-            return Ok(true);
-        }
-        // A crash in the first seconds leaves the header and no fragment yet.
-        let moov = boxes.iter().position(|b| &b.kind == b"moov");
-        let mdat = boxes.iter().position(|b| &b.kind == b"mdat");
-        match moov {
-            Some(m) if mdat.is_none_or(|d| m < d) => has_mvex(&mut file, &boxes[m]),
-            _ => Ok(false),
-        }
-    };
-    check().unwrap_or(false)
+    try_unfinished(path).unwrap_or(false)
+}
+
+/// Callers caching the answer should retry files that were locked or temporarily unavailable.
+pub fn try_unfinished(path: &Path) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let boxes = scan(&mut file, len, LOOK_AHEAD)?;
+    if boxes.iter().any(|b| &b.kind == b"moof") {
+        return Ok(true);
+    }
+    // A crash in the first seconds leaves the header and no fragment yet.
+    let moov = boxes.iter().position(|b| &b.kind == b"moov");
+    let mdat = boxes.iter().position(|b| &b.kind == b"mdat");
+    match moov {
+        Some(m) if mdat.is_none_or(|d| m < d) => has_mvex(&mut file, &boxes[m]),
+        _ => Ok(false),
+    }
 }
 
 /// What `mvex/trex` says each track's samples are unless a fragment says otherwise.

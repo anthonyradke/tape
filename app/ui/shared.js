@@ -51,16 +51,18 @@ function qualityText(s) {
 }
 
 function bytes(n) {
+  if (n >= 1e12) return `${(n / 1e12).toFixed(1)} TB`;
   if (n >= 1e9) return `${(n / 1e9).toFixed(1)} GB`;
   if (n >= 1e6) return `${Math.round(n / 1e6)} MB`;
   return `${Math.round(n / 1e3)} KB`;
 }
 
+const localTime = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const localDay = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
 function when(ms) {
   const d = new Date(ms);
   const today = new Date().toDateString() === d.toDateString();
-  const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  return today ? `Today, ${time}` : `${d.toLocaleDateString([], { month: "short", day: "numeric" })}, ${time}`;
+  return `${today ? "Today" : localDay.format(d)}, ${localTime.format(d)}`;
 }
 
 function toast(text, bad) {
@@ -523,17 +525,37 @@ const Gallery = (() => {
   let options = { rename: true, browse: true };
   let playerChanged = () => {};
   let clips = [];
+  let byPath = new Map();
+  let results = [];
+  let grid;
   let game = "";
   let kind = "all";
+  let order = "newest";
+  let query = "";
+  const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
   // The clip in the player, by path: the list reloads under it (a save puts a new clip on top), so
   // an index would end up pointing at a neighbour.
   let currentPath = null;
   let making = false;
   let asleep = false; // the window is hidden: no thumbnails
-  let drawn = ""; // the filter the list was last drawn with
   const unreadable = new Set(); // no point retrying these until the next run
 
-  const shown = () => clips.filter((c) => (!game || c.game === game) && (kind === "all" || c.kind === kind || (kind === "starred" && c.starred)));
+  // Navigation, deletion and playback use exactly the same order as the visible results.
+  function filterClips() {
+    const words = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    const list = clips.filter((c) => {
+      if (game && c.game !== game) return false;
+      if (kind === "starred" ? !c.starred : kind === "unfinished" ? !c.unfinished : kind !== "all" && c.kind !== kind) return false;
+      if (!words.length) return true;
+      const text = `${c.game} ${c.name}`.toLowerCase();
+      return words.every((word) => text.includes(word));
+    });
+    if (order === "oldest") list.reverse();
+    if (order === "largest") list.sort((a, b) => b.bytes - a.bytes);
+    if (order === "smallest") list.sort((a, b) => a.bytes - b.bytes);
+    if (order === "name") list.sort((a, b) => byName.compare(a.name, b.name));
+    return list;
+  }
 
   function gameOptions() {
     const counts = new Map();
@@ -572,27 +594,82 @@ const Gallery = (() => {
     return `<button class="cloud-chip ${Cloud.tone(u)}" data-act="links" title="Cloud storage for shared links: ${bytes(u.used)} of the free ${bytes(u.free)}">${Cloud.ring(u, 18, false)}<span>${bytes(u.used)} / ${bytes(u.free)}</span></button>`;
   }
 
-  function renderList() {
+  function mountList() {
+    const search = `<label class="clip-search">
+        <svg viewBox="0 0 16 16"><circle cx="6.7" cy="6.7" r="4.6"/><path d="m10.3 10.3 3.6 3.6"/></svg>
+        <input type="search" class="text" id="clip-search" aria-label="Search clips" spellcheck="false" placeholder="Search names or games" title="Search names or games (Ctrl+F)">
+      </label>`;
+    const filters = `<select class="game-pick" aria-label="Game"></select>
+      <div class="seg">${KINDS.map(([v, label]) => `<button data-kind="${v}">${label}</button>`).join("")}
+        ${options.browse ? '<button data-kind="unfinished" title="Recordings you can repair" hidden>Unfinished</button>' : ""}
+      </div>`;
+    box.innerHTML = `<header class="top gallery-bar" data-tauri-drag-region>
+        <h1 data-tauri-drag-region>Clips<span class="count" role="status"></span></h1>
+        <div class="sp" data-tauri-drag-region></div>
+        <div class="gallery-cloud">${cloudChip()}</div>
+        ${options.browse ? search : filters}
+      </header>
+      ${options.browse ? `<div class="clip-filters">${filters}<div class="sp"></div>
+        <select id="clip-order" aria-label="Sort clips">
+          <option value="newest">Newest first</option><option value="oldest">Oldest first</option>
+          <option value="largest">Largest first</option><option value="smallest">Smallest first</option>
+          <option value="name">File name</option>
+        </select>
+      </div>` : ""}
+      <div class="grid"></div>`;
+    grid = new ClipGrid(box.querySelector(".grid"), card, fillThumbs);
+    const input = $("clip-search");
+    input?.addEventListener("input", () => {
+      query = input.value;
+      renderList(true);
+    });
+    input?.addEventListener("keydown", (e) => {
+      if (e.isComposing) return;
+      if (e.key === "Enter" && results.length) {
+        input.blur();
+        show(0);
+      }
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        e.preventDefault();
+        if (!query) return input.blur();
+        input.value = query = "";
+        renderList(true);
+      }
+    });
+    $("clip-order")?.addEventListener("change", (e) => {
+      order = e.target.value;
+      renderList(true);
+      resync();
+    });
+  }
+
+  function resetFilters() {
+    game = query = "";
+    kind = "all";
+    if ($("clip-search")) $("clip-search").value = "";
+    renderList(true);
+  }
+
+  function renderList(reset = false) {
     if (!box) return;
-    const list = shown();
+    results = filterClips();
+    const count = results.length === clips.length ? clips.length : `${results.length} of ${clips.length}`;
+    const size = results.reduce((sum, c) => sum + c.bytes, 0);
+    box.querySelector(".count").textContent = clips.length ? `${count} · ${bytes(size)}` : "";
+    box.querySelector(".game-pick").value = game;
+    for (const button of box.querySelectorAll("[data-kind]")) {
+      const on = button.dataset.kind === kind;
+      button.classList.toggle("on", on);
+      button.setAttribute("aria-pressed", on);
+    }
     const empty = !clips.length
       ? "Nothing saved yet. Clips show up here as soon as you save them."
       : kind === "starred" && !clips.some((c) => c.starred)
         ? "Nothing starred yet. Star a clip in the player to keep it handy here."
         : "Nothing here matches.";
-    // A redraw stays where it was scrolled to. A different filter starts at the top.
-    const filter = `${kind}\n${game}`;
-    const top = filter === drawn ? box.querySelector(".grid")?.scrollTop : 0;
-    drawn = filter;
-    box.innerHTML = `<header class="top gallery-bar" data-tauri-drag-region>
-        <h1 data-tauri-drag-region>Clips<span class="count">${clips.length || ""}</span></h1>
-        <div class="sp" data-tauri-drag-region></div>
-        ${cloudChip()}
-        <select class="game-pick" aria-label="Game">${gameOptions().map(([v, label]) => `<option value="${esc(v)}" ${v === game ? "selected" : ""}>${esc(label)}</option>`).join("")}</select>
-        <div class="seg">${KINDS.map(([v, label]) => `<button data-kind="${v}" class="${v === kind ? "on" : ""}">${label}</button>`).join("")}</div>
-      </header>
-      <div class="grid">${list.length ? list.map(card).join("") : `<div class="empty">${empty}</div>`}</div>`;
-    if (top) box.querySelector(".grid").scrollTop = top;
+    const clear = clips.length ? ' <button class="link" data-kind="reset">Clear filters</button>' : "";
+    grid.set(results, `<div class="empty">${empty}${clear}</div>`, reset);
   }
 
   // Only the one tile, since redrawing them all for each thumbnail would restart the others loading.
@@ -617,6 +694,24 @@ const Gallery = (() => {
     });
   }
 
+  // WebView2 can signal "seeked" before a decoded frame reaches the canvas, leaving a
+  // black thumbnail in the cache. Subscribe during the seek so we don't miss a paused
+  // video's only frame. A hidden webview can stop delivering presentation callbacks.
+  async function seekThumbnail(video, time) {
+    const seeked = once(video, "seeked");
+    video.currentTime = time;
+    if (!video.requestVideoFrameCallback) return seeked;
+    let ticket, timer;
+    const frame = new Promise((resolve) => (ticket = video.requestVideoFrameCallback(resolve)));
+    try {
+      await seeked;
+      await Promise.race([frame, new Promise((resolve) => (timer = setTimeout(resolve, 200)))]);
+    } finally {
+      video.cancelVideoFrameCallback(ticket);
+      clearTimeout(timer);
+    }
+  }
+
   // Thumbnails are grabbed from the video itself and kept on disk, so each is only made once.
   // Returns what was saved. Throws if the webview can't decode the file.
   async function makeThumb(clip) {
@@ -629,9 +724,7 @@ const Gallery = (() => {
     try {
       await ready;
       const seconds = Number.isFinite(video.duration) ? video.duration : 0;
-      const seeked = once(video, "seeked");
-      video.currentTime = Math.min(1.5, seconds / 2);
-      await seeked;
+      await seekThumbnail(video, Math.min(1.5, seconds / 2));
       const canvas = document.createElement("canvas");
       canvas.width = THUMB_WIDTH;
       canvas.height = THUMB_HEIGHT;
@@ -648,18 +741,19 @@ const Gallery = (() => {
     }
   }
 
-  // One at a time, newest first, and never while something's playing or the window is hidden.
+  // One at a time. Check the current viewport again after every seek so a scroll or search
+  // doesn't leave hundreds of offscreen videos queued in front of the one now in view.
   async function fillThumbs() {
-    if (making) return;
+    if (making || !grid) return;
     making = true;
-    for (;;) {
-      const next = clips.find((c) => !c.thumb && !unreadable.has(c.key));
-      if (!next || isOpen() || asleep) break;
+    while (!isOpen() && !asleep && !document.hidden) {
+      const next = grid.nextMissing(unreadable);
+      if (!next) break;
       try {
         const made = await makeThumb(next);
         if (!made.thumb) unreadable.add(next.key); // couldn't be kept, so don't go round again
-        const clip = clips.find((c) => c.key === next.key); // the list may have reloaded meanwhile
-        if (clip) renderThumb(Object.assign(clip, made));
+        const clip = byPath.get(next.path); // the list may have reloaded meanwhile
+        if (clip?.key === next.key) renderThumb(Object.assign(clip, made));
       } catch {
         unreadable.add(next.key);
       }
@@ -667,12 +761,40 @@ const Gallery = (() => {
     making = false;
   }
 
-  async function load() {
-    clips = await invoke("clips");
-    if (game && !clips.some((c) => c.game === game)) game = "";
-    renderList();
-    resync();
-    fillThumbs();
+  document.addEventListener("visibilitychange", fillThumbs);
+
+  // Saves can arrive together from multiple monitors. Coalesce requests and never replace
+  // a newer result with an older one. All callers wait for the final list.
+  let loading, reload;
+  function load() {
+    reload = true;
+    if (!loading) loading = readClips().finally(() => (loading = null));
+    return loading;
+  }
+
+  async function readClips() {
+    while (reload) {
+      reload = false;
+      let next;
+      try {
+        next = await invoke("clips");
+      } catch (err) {
+        toast(`Couldn't load clips. ${err}`, true);
+        continue;
+      }
+      if (reload) continue;
+      clips = next;
+      byPath = new Map(clips.map((c) => [c.path, c]));
+      if (game && !clips.some((c) => c.game === game)) game = "";
+      const unfinished = box.querySelector('[data-kind="unfinished"]');
+      if (unfinished) {
+        unfinished.hidden = !clips.some((c) => c.unfinished);
+        if (unfinished.hidden && kind === "unfinished") kind = "all";
+      }
+      box.querySelector(".game-pick").innerHTML = gameOptions().map(([v, label]) => `<option value="${esc(v)}">${esc(label)}</option>`).join("");
+      renderList();
+      resync();
+    }
   }
 
   // After the list or the filter changes: the player keeps its clip, or closes if the file's gone.
@@ -693,15 +815,17 @@ const Gallery = (() => {
   const player = () => $("player");
   const video = () => $("player-video");
   // Out of every clip, not just those the filter shows: unstarring one under Starred leaves it playing.
-  const playing = () => (currentPath == null ? undefined : clips.find((c) => c.path === currentPath));
-  const index = () => shown().findIndex((c) => c.path === currentPath);
+  const playing = () => byPath.get(currentPath);
+  const index = () => results.indexOf(playing());
 
   function show(at, time) {
-    const clip = shown()[at];
+    const clip = results[at];
     if (!clip) return;
+    if (box.contains(document.activeElement)) document.activeElement.blur();
     if (!isOpen()) playerChanged(true);
     closeTrim();
     closeMenu();
+    details = null;
     currentPath = clip.path;
     const v = video();
     $("player-note").hidden = true;
@@ -735,7 +859,7 @@ const Gallery = (() => {
   function renderNav() {
     const i = index();
     $("player-prev").disabled = i <= 0;
-    $("player-next").disabled = i < 0 || i === shown().length - 1;
+    $("player-next").disabled = i < 0 || i === results.length - 1;
   }
 
   function renderShare() {
@@ -760,17 +884,10 @@ const Gallery = (() => {
 
   Cloud.onChange(() => {
     renderShare();
-    const chip = box?.querySelector(".cloud-chip");
-    const html = cloudChip();
-    if (chip) {
-      if (html) chip.outerHTML = html;
-      else chip.remove();
-    } else if (html) {
-      box?.querySelector(".gallery-bar .game-pick")?.insertAdjacentHTML("beforebegin", html); // where renderList puts it
-    }
+    if (box) box.querySelector(".gallery-cloud").innerHTML = cloudChip();
     // Badges only; a full redraw would restart thumbnails that are loading.
     if (box) for (const el of box.querySelectorAll(".tile")) {
-      const c = clips.find((x) => x.path === el.dataset.play);
+      const c = byPath.get(el.dataset.play);
       const thumb = el.querySelector(".thumb");
       thumb?.querySelector(".shared")?.remove();
       if (c && thumb) thumb.insertAdjacentHTML("beforeend", linkBadge(c));
@@ -789,6 +906,7 @@ const Gallery = (() => {
     if (!isOpen()) return;
     closeTrim();
     closeMenu();
+    details = null;
     currentPath = null;
     player().hidden = true;
     $("player-scrim").hidden = true;
@@ -800,12 +918,10 @@ const Gallery = (() => {
 
   function play(path, time) {
     // A filter that leaves it out gives way.
-    if (!shown().some((c) => c.path === path) && clips.some((c) => c.path === path)) {
-      kind = "all";
-      game = "";
-      renderList();
-    }
-    show(shown().findIndex((c) => c.path === path), time);
+    const clip = byPath.get(path);
+    if (!clip) return;
+    if (!results.includes(clip)) resetFilters();
+    show(results.indexOf(clip), time);
   }
 
   const isOpen = () => currentPath != null;
@@ -827,9 +943,10 @@ const Gallery = (() => {
     const on = !clip.starred;
     try {
       await invoke("star_clip", { path: clip.path, on });
-      clip.starred = on;
-      renderBar();
+      const updated = byPath.get(clip.path);
+      if (updated?.key === clip.key) updated.starred = on;
       renderList();
+      resync();
     } catch (err) {
       toast(String(err), true);
     }
@@ -838,12 +955,27 @@ const Gallery = (() => {
   function openMenu() {
     const menu = $("player-menu");
     if (!menu.hidden) return closeMenu();
-    menu.innerHTML = `${options.rename ? `<button class="menu-item" data-player="rename">Rename</button>` : ""}
+    const clip = playing();
+    if (!clip) return;
+    const rates = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2];
+    menu.innerHTML = `<label class="menu-speed">Speed<select id="player-rate" aria-label="Playback speed">
+        ${rates.map((rate) => `<option value="${rate}" ${video().playbackRate === rate ? "selected" : ""}>${rate === 1 ? "Normal" : `${rate}×`}</option>`).join("")}
+      </select></label>
+      ${clip.kind === "recording" && !clip.unfinished ? `
+        <button class="menu-item" data-player="prev-marker">Previous marker<kbd>[</kbd></button>
+        <button class="menu-item" data-player="next-marker">Next marker<kbd>]</kbd></button>` : ""}
+      <div class="menu-sep"></div>
+      ${options.rename ? `<button class="menu-item" data-player="rename">Rename</button>` : ""}
       <button class="menu-item" data-player="reveal">Show in folder</button>
       <button class="menu-item" data-player="external">Open with default app</button>
       <div class="menu-sep"></div>
       <button class="menu-item danger" data-player="delete" id="player-delete">Delete</button>`;
     menu.hidden = false;
+    $("player-rate").onchange = (event) => {
+      const rate = Number(event.target.value);
+      video().defaultPlaybackRate = video().playbackRate = rate;
+      closeMenu();
+    };
   }
 
   function closeMenu() {
@@ -917,9 +1049,9 @@ const Gallery = (() => {
     }
     deleteArmed = 0;
     removing = true;
-    // The next older one takes its place, or the newer one if it was the last. None does if the
+    // The next one takes its place, or the previous one if it was the last. None does if the
     // filter left this one out.
-    const list = shown();
+    const list = results;
     const i = list.indexOf(clip);
     const next = i < 0 ? undefined : list[i + 1] || list[i - 1];
     release();
@@ -982,13 +1114,65 @@ const Gallery = (() => {
   // To a tenth of a second, which is as close as anyone drags.
   const fine = (t) => `${clock(t)}.${Math.floor((t % 1) * 10)}`;
 
+  // Marker navigation and trim share a single read, including when both keys are pressed
+  // while a long file is opening. Keep only the current video's index.
+  let details = null;
+  async function clipDetails(clip) {
+    if (details?.key !== clip.key) {
+      details = { key: clip.key, done: invoke("clip_info", { path: clip.path }).then((info) => {
+        info.keyframes.sort((a, b) => a - b);
+        info.markers = (info.markers || []).sort((a, b) => a - b);
+        return info;
+      }) };
+    }
+    const mine = details;
+    try {
+      const info = await mine.done;
+      if (mine === details && playing()?.key === clip.key) return info;
+    } catch (err) {
+      if (mine === details) {
+        details = null;
+        toast(String(err), true);
+      }
+    }
+  }
+
+  // First timestamp after t. A long recording can have thousands of keyframes.
+  function after(times, t) {
+    let lo = 0, hi = times.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (times[mid] <= t) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  async function jumpMarker(direction) {
+    closeMenu();
+    const clip = playing();
+    if (!clip || clip.unfinished) return;
+    const info = await clipDetails(clip);
+    if (!info) return;
+    const markers = info.markers;
+    if (!markers.length) return toast("No markers in this recording.");
+    const at = video().currentTime;
+    const i = direction > 0 ? after(markers, at + 0.001) : after(markers, at - 0.001) - 1;
+    if (i < 0 || i >= markers.length) return toast(direction > 0 ? "No later marker." : "No earlier marker.");
+    video().pause();
+    video().currentTime = markers[i];
+    toast(`Marker ${i + 1} of ${markers.length} · ${fine(markers[i])}`);
+  }
+
   // A cut can only start where a keyframe is, so the start handle jumps between them.
-  const snap = (t) => trim.keyframes.reduce((best, k) => (k <= t + 0.001 ? Math.max(best, k) : best), trim.keyframes[0] || 0);
+  const snap = (t) => trim.keyframes[Math.max(0, after(trim.keyframes, t + 0.001) - 1)] || 0;
 
   // Chapter marks (from the marker key) pull a dragged handle onto them from this close.
   const MARKER_PULL = 0.5;
   const toMarker = (t) => {
-    const near = trim.markers.reduce((best, m) => (Math.abs(m - t) < Math.abs(best - t) ? m : best), Infinity);
+    const i = after(trim.markers, t);
+    const prev = trim.markers[i - 1] ?? -Infinity, next = trim.markers[i] ?? Infinity;
+    const near = t - prev <= next - t ? prev : next;
     return Math.abs(near - t) <= MARKER_PULL ? near : t;
   };
 
@@ -1010,14 +1194,9 @@ const Gallery = (() => {
   }
 
   async function loadTrim(clip) {
-    let info;
-    try {
-      info = await invoke("clip_info", { path: clip.path });
-    } catch (err) {
-      return toast(String(err), true);
-    }
-    if (trim || playing()?.path !== clip.path) return;
-    const markers = info.markers || [];
+    const info = await clipDetails(clip);
+    if (!info || trim || playing()?.key !== clip.key) return;
+    const markers = info.markers;
     trim = { path: clip.path, keyframes: info.keyframes, markers, duration: info.duration, start: 0, end: info.duration, saving: false };
     const ticks = info.keyframes.length <= 400 ? info.keyframes.map((k) => `<i style="left:${(k / info.duration) * 100}%"></i>`).join("") : "";
     const marks = markers.map((m) => `<b style="left:${(m / info.duration) * 100}%" title="Marker at ${fine(m)}"></b>`).join("");
@@ -1040,12 +1219,7 @@ const Gallery = (() => {
     $("player-trim").hidden = false;
     $("player-trim-btn").classList.add("on");
     renderTrim();
-    const tick = () => {
-      if (!trim) return;
-      followPlayhead();
-      frame = requestAnimationFrame(tick);
-    };
-    frame = requestAnimationFrame(tick);
+    followPlayhead();
   }
 
   function closeTrim() {
@@ -1053,6 +1227,7 @@ const Gallery = (() => {
     trim = null;
     dragging = null;
     cancelAnimationFrame(frame);
+    frame = 0;
     $("player-trim").hidden = true;
     $("player-trim").innerHTML = "";
     $("player-trim-btn").classList.remove("on");
@@ -1083,11 +1258,16 @@ const Gallery = (() => {
 
   // Keeps the playhead marker in place and playback inside the cut.
   function followPlayhead() {
+    if (!trim) return;
     const v = video();
     const head = $("trim-head");
     if (!head) return;
     head.style.left = `${(v.currentTime / trim.duration) * 100}%`;
     if (!dragging && !v.paused && (v.currentTime >= trim.end || v.currentTime < trim.start - 0.25)) v.currentTime = trim.start;
+    if (!v.paused && !frame) frame = requestAnimationFrame(() => {
+      frame = 0;
+      followPlayhead();
+    });
   }
 
   // `exact` is for the arrow keys, which step past a marker rather than sticking to it.
@@ -1133,8 +1313,8 @@ const Gallery = (() => {
     if (edge === "start") {
       // Keyframe by keyframe.
       const keys = trim.keyframes;
-      const i = keys.findIndex((k) => Math.abs(k - trim.start) < 0.001);
-      const next = keys[Math.max(0, Math.min(keys.length - 1, i + (back ? -1 : 1)))];
+      const i = back ? after(keys, trim.start - 0.001) - 1 : after(keys, trim.start + 0.001);
+      const next = keys[Math.max(0, Math.min(keys.length - 1, i))];
       if (next != null) setEdge("start", next, true);
     } else {
       setEdge("end", trim.end + (back ? -1 : 1) * (e.shiftKey ? 1 : 0.1), true);
@@ -1162,7 +1342,7 @@ const Gallery = (() => {
   // ---------- keys ----------
 
   const FRAME = 1 / 60; // the player can't tell the frame rate; tape records 60 fps by default
-  const KEY_HELP = "Keys: Space play/pause · J/L back/forward 10 s · K pause · ←/→ 5 s · , and . one frame · I/O trim start/end · Delete (twice) moves to the Recycle Bin";
+  const KEY_HELP = "Keys: Space play/pause · J/L back/forward 10 s · K pause · ←/→ 5 s · , and . one frame · [ and ] previous/next marker · I/O trim start/end · Delete (twice) moves to the Recycle Bin";
 
   function seek(by) {
     const v = video();
@@ -1189,12 +1369,19 @@ const Gallery = (() => {
   // Only while the player is up, and never while typing or with a modifier held, which is
   // someone else's shortcut. A focused trim handle keeps its arrow keys.
   document.addEventListener("keydown", (e) => {
+    if (!isOpen() && options.browse && document.body.dataset.tab === "gallery" &&
+        !e.altKey && !e.metaKey && !e.defaultPrevented && !document.querySelector(".modal:not([hidden])") &&
+        ((e.ctrlKey && e.key.toLowerCase() === "f") || (!e.ctrlKey && e.key === "/" && e.target !== $("clip-search")))) {
+      e.preventDefault();
+      $("clip-search").select();
+      return;
+    }
     if (!isOpen() || e.ctrlKey || e.altKey || e.metaKey || e.defaultPrevented) return;
     if (e.target.closest?.("input, textarea, select, [contenteditable]")) return;
     if (e.target.closest?.(".trim-handle") && e.key.startsWith("Arrow")) return;
     const v = video();
     const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-    const browse = options.browse && index() >= 0;
+    const browse = options.browse && ["n", "p", "ArrowDown", "ArrowUp"].includes(key) && index() >= 0;
     const actions = {
       " ": () => (v.paused ? v.play().catch(() => {}) : v.pause()),
       k: () => v.pause(),
@@ -1206,6 +1393,8 @@ const Gallery = (() => {
       ".": () => (v.pause(), seek(FRAME)),
       i: () => trimEdge("start"),
       o: () => trimEdge("end"),
+      "[": () => jumpMarker(-1),
+      "]": () => jumpMarker(1),
       Delete: deleteKey,
       ...(browse ? { n: () => show(index() + 1), ArrowDown: () => show(index() + 1), p: () => show(index() - 1), ArrowUp: () => show(index() - 1) } : {}),
     };
@@ -1224,13 +1413,14 @@ const Gallery = (() => {
     box = element;
     if (onPlayer) playerChanged = onPlayer;
     options = { ...options, ...opts };
+    mountList();
     // A popup over the dimmed page. Clicking the dimmed part closes it.
     document.body.insertAdjacentHTML("beforeend", `<div class="scrim" id="player-scrim" hidden data-player="close"></div>
     <div class="player" id="player" hidden role="dialog" aria-modal="true" aria-label="Player">
       <div class="player-bar">
         <div class="player-info" id="player-info"></div>
-        <button class="btn sm press" id="player-prev" data-player="prev" ${options.browse ? `title="Newer (P)"` : ""}>Newer</button>
-        <button class="btn sm press" id="player-next" data-player="next" ${options.browse ? `title="Older (N)"` : ""}>Older</button>
+        <button class="btn sm press" id="player-prev" data-player="prev" ${options.browse ? `title="Previous clip (P)"` : ""}>Previous</button>
+        <button class="btn sm press" id="player-next" data-player="next" ${options.browse ? `title="Next clip (N)"` : ""}>Next</button>
         <button class="btn sm ghost icon press star-btn" id="player-star" data-player="star" aria-label="Star">${STAR}</button>
         <button class="btn sm press" id="player-trim-btn" data-player="trim" title="Cut it down and save the result as a new clip (I and O set the start and end)"><svg viewBox="0 0 16 16"><circle cx="4" cy="4.5" r="2"/><circle cx="4" cy="11.5" r="2"/><path d="M5.6 5.6L13 12M5.6 10.4L13 4"/></svg>Trim</button>
         <button class="btn sm press" id="player-repair" data-player="repair" hidden title="This recording was never finished, probably because tape or Windows stopped while it was recording. Repair finishes it in place, keeping everything that reached the disk.">Repair</button>
@@ -1239,7 +1429,7 @@ const Gallery = (() => {
           <button class="btn sm ghost icon press" data-player="menu" title="More" aria-label="More"><svg viewBox="0 0 16 16"><circle cx="3.5" cy="8" r=".6"/><circle cx="8" cy="8" r=".6"/><circle cx="12.5" cy="8" r=".6"/></svg></button>
           <div class="menu" id="player-menu" hidden></div>
         </div>
-        <span class="keys-help" tabindex="0" role="note" title="${KEY_HELP}${options.browse ? " · N/P or ↓/↑ older/newer clip" : ""} · Esc closes" aria-label="Keyboard keys">?</span>
+        <span class="keys-help" tabindex="0" role="note" title="${KEY_HELP}${options.browse ? " · N/P or ↓/↑ next/previous clip" : ""} · Esc closes" aria-label="Keyboard keys">?</span>
         <button class="btn sm ghost icon press" data-player="close" title="Close (Esc)" aria-label="Close"><svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
       </div>
       <video id="player-video" controls></video>
@@ -1247,6 +1437,7 @@ const Gallery = (() => {
       <div class="trim" id="player-trim" hidden></div>
     </div>`);
     const v = video();
+    for (const type of ["play", "pause", "seeking", "seeked"]) v.addEventListener(type, followPlayhead);
     v.volume = Number(localStorage.getItem("volume") ?? 1);
     v.addEventListener("volumechange", () => localStorage.setItem("volume", v.volume));
     v.addEventListener("error", () => {
@@ -1259,7 +1450,7 @@ const Gallery = (() => {
   document.addEventListener("change", (e) => {
     if (!e.target.matches(".game-pick")) return;
     game = e.target.value;
-    renderList();
+    renderList(true);
     resync();
   });
 
@@ -1270,8 +1461,9 @@ const Gallery = (() => {
     const { play: path, kind: wanted, player: action } = target.dataset;
     if (path) return play(path);
     if (wanted) {
+      if (wanted === "reset") return resetFilters();
       kind = wanted;
-      renderList();
+      renderList(true);
       return resync();
     }
     const clip = playing();
@@ -1279,6 +1471,8 @@ const Gallery = (() => {
     switch (action) {
       case "prev": return show(index() - 1);
       case "next": return show(index() + 1);
+      case "prev-marker": return jumpMarker(-1);
+      case "next-marker": return jumpMarker(1);
       case "close": return stop();
       case "star": return toggleStar();
       case "menu": return openMenu();

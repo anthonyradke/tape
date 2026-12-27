@@ -244,10 +244,20 @@ body[data-tab="settings"] .page:not(#page-settings) { display: none; }
 /* ---------- clips page ---------- */
 
 .gallery { min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.gallery-cloud:empty { display: none; }
+.clip-search { display: flex; position: relative; align-items: center; flex: 0 1 236px; min-width: 120px; }
+.clip-search svg { position: absolute; left: 10px; width: 14px; height: 14px; color: var(--muted-fg); pointer-events: none; }
+.clip-search input.text { padding-left: 31px; height: 28px; }
+.clip-filters { display: flex; align-items: center; gap: 10px; padding: 14px 20px 0; }
+#clip-order { flex: 0 0 127px; height: 28px; }
 .game-pick { flex: 0 1 220px; height: 28px; }
 .grid {
-  flex: 1; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-  gap: 16px 12px; align-content: start; padding: 16px 20px 28px;
+  flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px 28px;
+  scrollbar-gutter: stable; overflow-anchor: none;
+}
+.tile-rows {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 16px 12px; align-content: start;
 }
 .grid .empty { grid-column: 1 / -1; }
 .tile { display: block; min-width: 0; border-radius: var(--r); }
@@ -303,6 +313,9 @@ body[data-tab="settings"] .page:not(#page-settings) { display: none; }
 .menu[hidden] { display: none; }
 .menu-item { display: flex; align-items: center; width: 100%; height: 30px; padding: 0 10px; border-radius: var(--r-md); font-size: 12.5px; white-space: nowrap; }
 .menu-item:hover { background: var(--hover); }
+.menu-item kbd { margin-left: auto; color: var(--muted-fg); }
+.menu-speed { display: flex; align-items: center; gap: 18px; padding: 5px 6px 6px 10px; font-size: 12.5px; }
+.menu-speed select { height: 26px; min-width: 96px; }
 .menu-item.danger { color: var(--bad); }
 .menu-item.danger.armed { background: rgba(248, 113, 113, .14); font-weight: 600; }
 .menu-sep { height: 1px; margin: 4px 2px; background: var(--border); }
@@ -419,7 +432,8 @@ pre {
 .overlay-page .gallery-bar h1, .overlay-page .gallery-bar > .sp { display: none; }
 .overlay-page .game-pick { flex: 1 1 100%; }
 .overlay-page .gallery-bar .seg { flex: 1; }
-.overlay-page .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 8px; padding: 12px 14px 16px; }
+.overlay-page .grid { padding: 12px 14px 16px; }
+.overlay-page .tile-rows { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 8px; }
 /* While a clip plays the window widens to the left: the panel keeps its place on the right,
    dimmed, and the player takes the rest. --panel matches PANEL_WIDTH in overlay.rs. */
 .overlay-page { --panel: 380px; }

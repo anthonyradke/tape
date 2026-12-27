@@ -83,6 +83,7 @@ function renderStatus(s) {
 }
 
 function showPane(name) {
+  Gallery.sleep(name !== "clips");
   document.body.dataset.pane = name;
   localStorage.setItem("pane", name);
   document.querySelectorAll("[data-pane-name]").forEach((b) => b.classList.toggle("on", b.dataset.paneName === name));
@@ -104,7 +105,6 @@ function hide() {
 async function opened() {
   openedAt = Date.now();
   visible = true;
-  Gallery.sleep(false);
   document.activeElement?.blur(); // a slider left focused last time would hold the settings back
   await refresh();
   if (!visible) return; // closed again already
@@ -147,13 +147,16 @@ window.addEventListener("blur", () => {
   if (Date.now() - openedAt > IGNORE_BLUR_MS) hide();
 });
 
-listen("status", (e) => view && renderStatus(e.payload));
-listen("changed", refresh);
+listen("status", (e) => visible && view && renderStatus(e.payload));
+listen("changed", () => visible && refresh());
+listen("library-changed", () => {
+  if (visible && document.body.dataset.pane === "clips" && !Gallery.isOpen()) Gallery.load();
+});
 listen("error", (e) => toast(e.payload, true));
 listen("saved", (e) => {
+  if (!visible) return;
   toast(`Saved ${e.payload.split(/[\\/]/).pop()}`);
-  refresh();
-  if (visible && document.body.dataset.pane === "clips") Gallery.load(); // else when it's next opened
+  if (document.body.dataset.pane === "clips") Gallery.load(); // else when it's next opened
 });
 listen("overlay-shown", opened);
 listen("overlay-hidden", closed);

@@ -169,7 +169,7 @@ function renderPerGame() {
   const s = view.settings;
   const names = Object.keys(s.perGame).sort((a, b) => a.localeCompare(b));
   const has = (game) => names.some((n) => n.toLowerCase() === game.toLowerCase());
-  const addable = view.games.filter((g) => !has(g));
+  const addable = recent.games.filter((g) => !has(g));
   const length = LENGTHS.find(([v]) => v === s.replaySeconds)?.[1] || clock(s.replaySeconds);
   const choice = (name, field, options, value) =>
     `<select data-game="${esc(name)}" data-game-key="${field}" aria-label="${esc(name)} ${field === "replaySeconds" ? "replay length" : "bitrate"}">${options
@@ -242,14 +242,45 @@ function renderLinks() {
   box.innerHTML = `<div class="links-top">${Cloud.ring(u, 112)}${Cloud.bars(u)}</div><div class="links-list">${Cloud.linkRows(u)}</div>`;
 }
 
+// Loading a folder can wake a sleeping disk. Capture, settings and the overlay all work
+// without waiting for it. A burst of saves needs only one more scan after the current one.
+let recent = { folder: null, games: [], clips: null };
+let readingRecent = false;
+let recentDirty = false;
+
+async function loadRecent() {
+  recentDirty = true;
+  if (readingRecent || !view) return;
+  readingRecent = true;
+  try {
+    while (recentDirty) {
+      recentDirty = false;
+      const folder = view.folder;
+      const data = await invoke("recent");
+      if (folder !== view.folder || recentDirty) continue;
+      recent = { ...data, folder };
+      renderClips();
+      renderSettings();
+    }
+  } catch (err) {
+    $("clips").innerHTML = `<div class="empty-row">Couldn't load recent clips. ${esc(err)}</div>`;
+  } finally {
+    readingRecent = false;
+  }
+}
+
 function renderClips() {
   const list = $("clips");
-  if (!view.clips.length) {
+  if (!recent.clips) {
+    list.innerHTML = `<div class="empty-row">Loading clips…</div>`;
+    return;
+  }
+  if (!recent.clips.length) {
     const key = view.settings.hotkeys.saveClip || "the save key";
     list.innerHTML = `<div class="empty-row">Nothing saved yet. Press ${esc(key)} during a game to keep the last ${esc((LENGTHS.find(([v]) => v === view.settings.replaySeconds) || [0, "few minutes"])[1])}.</div>`;
     return;
   }
-  list.innerHTML = view.clips
+  list.innerHTML = recent.clips
     .map((c) => `<button class="clip" data-open="${esc(c.path)}" title="Play. Right-click to show in folder."><span class="name">${esc(c.game)}${c.kind === "recording" ? ` <span class="tag">Recording</span>` : ""}</span><span class="when">${when(c.modified)}</span><span class="size">${bytes(c.bytes)}</span></button>`)
     .join("");
 }
@@ -328,8 +359,15 @@ async function updateClicked() {
 }
 
 function render() {
+  if (recent.folder !== view.folder) {
+    recent = { folder: view.folder, games: [], clips: null };
+    renderClips();
+    loadRecent();
+    if (document.body.dataset.tab === "gallery") Gallery.load();
+  } else if (!recent.clips?.length) {
+    renderClips();
+  }
   renderSettings();
-  renderClips();
   renderAlerts();
   renderKeys();
   renderUpdate();
@@ -390,10 +428,12 @@ function renderStatus(s) {
 // ---------- tabs ----------
 
 function showTab(name) {
+  Gallery.sleep(name !== "gallery");
   Gallery.stop();
   document.body.dataset.tab = name;
   document.querySelectorAll(".nav-tab").forEach((t) => t.classList.toggle("on", t.dataset.tabName === name));
   if (name === "gallery") return Gallery.load();
+  if (name === "capture") loadRecent();
 }
 
 // ---------- input ----------
@@ -568,9 +608,13 @@ listen("update", (e) => {
   renderUpdate();
 });
 listen("changed", refresh);
+listen("library-changed", () => {
+  loadRecent();
+  if (document.body.dataset.tab === "gallery" && !Gallery.isOpen()) Gallery.load();
+});
 listen("saved", (e) => {
   toast(`Saved ${e.payload.split(/[\\/]/).pop()}`);
-  refresh();
+  loadRecent();
   if (document.body.dataset.tab === "gallery") Gallery.load();
 });
 listen("error", (e) => toast(e.payload, true));

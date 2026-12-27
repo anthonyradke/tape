@@ -25,6 +25,18 @@
       const made = await Gallery.makeThumb(clip);
       out.thumb = !!made.thumb;
       out.seconds = made.seconds;
+      if (made.thumb) {
+        // The test pattern always has bright colors, even at a keyframe. A JPEG can
+        // decode successfully and still be blank when drawn before frame presentation.
+        const img = new Image();
+        img.crossOrigin = "anonymous";
+        img.src = convertFileSrc(made.thumb);
+        await img.decode();
+        const ctx = document.createElement("canvas").getContext("2d");
+        ctx.drawImage(img, 0, 0, 16, 9);
+        const pixels = ctx.getImageData(0, 0, 16, 9).data;
+        if (!pixels.some((v, i) => i % 4 !== 3 && v > 64)) throw new Error("Blank thumbnail");
+      }
     } catch (e) {
       out.thumb = false;
       out.thumbError = String(e);
@@ -57,6 +69,36 @@
     return out;
   }
 
+  // Exercise the same controls and rendered tiles as a click in the gallery.
+  async function gallery(renamed) {
+    await showTab("gallery");
+    const paths = () => [...document.querySelectorAll("#gallery .tile")].map((t) => t.dataset.play);
+    function check(ok, message) {
+      if (!ok) throw new Error(`Gallery: ${message}`);
+    }
+    const recent = await invoke("recent");
+    check(recent.games.includes("Test Game"), "missing game folder");
+    check(recent.clips.length === 3 && recent.clips.every((c, i) => paths()[i] === c.path), "recent order");
+    const search = $("clip-search");
+    search.value = "TEST renamed";
+    search.dispatchEvent(new Event("input"));
+    check(paths().length === 1 && paths()[0] === renamed, "search by game and name");
+    document.querySelector('[data-kind="clip"]').click();
+    check(paths().length === 0, "combined search and kind");
+    document.querySelector('[data-kind="reset"]').click();
+    check(paths().length === 3 && search.value === "", "clear filters");
+    document.querySelector('[data-kind="starred"]').click();
+    check(paths().length === 1 && paths()[0] === renamed, "starred filter");
+    document.querySelector('[data-kind="all"]').click();
+    const order = $("clip-order");
+    order.value = "largest";
+    order.dispatchEvent(new Event("change"));
+    const sizes = new Map(recent.clips.map((c) => [c.path, c.bytes]));
+    const sorted = paths().map((p) => sizes.get(p));
+    check(sorted[0] >= sorted[1] && sorted[1] >= sorted[2], "sort by size");
+    await showTab("capture");
+  }
+
   // Trims the recording, then stars, renames and deletes the copy, on real files.
   async function library(source) {
     const out = {};
@@ -81,6 +123,7 @@
     out.renamedStarred = !!after?.starred;
     out.renamedThumb = !!after?.thumb;
     out.oldNameGone = !(await find(trimmed));
+    await gallery(renamed);
     // The copy and the recording share an ending, so taking the recording's name has to fail.
     try {
       await invoke("rename_clip", { path: renamed, name: source.split(/[\\/]/).pop().replace(/\.mp4$/i, "") });

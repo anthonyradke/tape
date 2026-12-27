@@ -13,7 +13,7 @@ use tape_core::mp4::trim::{self, Info};
 use tape_core::naming;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::commands::{all_clips, clip_file, clip_key, thumbnails};
+use crate::commands::{clip_file, clip_key, thumbnails};
 use crate::state::{JsonFile, Shared};
 
 const THUMBNAIL_GRACE: Duration = Duration::from_secs(10 * 60);
@@ -81,9 +81,11 @@ fn thumbnail_of(app: &AppHandle, path: &Path) -> Option<(PathBuf, f64)> {
 }
 
 #[tauri::command]
-pub fn clip_info(app: AppHandle, path: String) -> Result<Info, String> {
-    let path = check(&app, &path)?;
-    trim::info(&path).map_err(|e| format!("Can't trim this file: {e}."))
+pub async fn clip_info(app: AppHandle, path: String) -> Result<Info, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = check(&app, &path)?;
+        trim::info(&path).map_err(|e| format!("Can't trim this file: {e}."))
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// Saves the part between `start` and `end` seconds as a new file beside the original, which is
@@ -99,7 +101,7 @@ pub async fn trim_clip(app: AppHandle, path: String, start: f64, end: f64) -> Re
         .map_err(|e| e.to_string())?;
     match result {
         Ok(_) => {
-            let _ = app.emit("changed", ());
+            let _ = app.emit("library-changed", ());
             Ok(to.display().to_string())
         }
         Err(e) => Err(format!("Couldn't trim: {e}.")),
@@ -147,7 +149,7 @@ pub async fn repair_clip(app: AppHandle, path: String) -> Result<f64, String> {
     if let (Some(old), Some(new)) = (old_key, new_key) {
         crate::share::moved(&app, &old, &new);
     }
-    let _ = app.emit("changed", ());
+    let _ = app.emit("library-changed", ());
     Ok(repaired.seconds)
 }
 
@@ -163,7 +165,7 @@ pub fn delete_clip(app: AppHandle, path: String) -> Result<(), String> {
     app.state::<Stars>().change(|s| {
         s.remove(&path);
     });
-    let _ = app.emit("changed", ());
+    let _ = app.emit("library-changed", ());
     Ok(())
 }
 
@@ -202,7 +204,7 @@ pub fn rename_clip(app: AppHandle, path: String, name: String) -> Result<String,
             s.insert(new.clone());
         });
     }
-    let _ = app.emit("changed", ());
+    let _ = app.emit("library-changed", ());
     Ok(new)
 }
 
@@ -248,7 +250,7 @@ pub fn prune(app: &AppHandle) {
             remove_leftovers(&entry.path(), is_unfinished_write, LEFTOVER_AGE);
         }
     }
-    let keys: BTreeSet<String> = all_clips(app).into_iter().map(|c| c.key).collect();
+    let keys: BTreeSet<String> = crate::catalog::scan(&folder).keys().collect();
     // Not one the gallery may be writing for a clip saved since the list above was made.
     let fresh = |path: &Path| {
         std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().map_or(true, |age| age < THUMBNAIL_GRACE))

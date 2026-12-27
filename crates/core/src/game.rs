@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crate::naming;
@@ -102,7 +103,7 @@ struct ByPath {
     named: Option<String>,
 }
 
-fn by_path(exe: &str) -> ByPath {
+fn by_path(exe: &str, lookup: impl FnOnce(&Path, &str) -> Option<String>) -> ByPath {
     let parts: Vec<&str> = exe.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
     let file = parts.last().map(|p| p.to_lowercase()).unwrap_or_default();
     let fixed = if file == "tape.exe" || file == "tape" {
@@ -113,13 +114,13 @@ fn by_path(exe: &str) -> ByPath {
     let named = if fixed.is_some() {
         None
     } else {
-        steam_game(exe, &parts).or_else(|| library_game(&parts)).map(|n| naming::clean(&n)).filter(|n| !n.is_empty())
+        steam_game(exe, &parts, lookup).or_else(|| library_game(&parts)).map(|n| naming::clean(&n)).filter(|n| !n.is_empty())
     };
     ByPath { file, fixed, named }
 }
 
 pub fn identify(app: &Foreground) -> Seen {
-    identify_with(app, &by_path(&app.exe))
+    identify_with(app, &by_path(&app.exe, manifest_name))
 }
 
 fn identify_with(app: &Foreground, path: &ByPath) -> Seen {
@@ -148,36 +149,93 @@ fn identify_with(app: &Foreground, path: &ByPath) -> Seen {
 /// tape's own overlay, should still file the clip under the game that's in it.
 #[derive(Default)]
 pub struct Tracker {
-    seen: Option<Seen>,
     last: Option<(String, Instant)>,
+    last_exe: String,
     /// What each executable's path says, kept because a Steam game's takes reading every
     /// manifest, and its title (a map, a score) can change on every poll.
     paths: HashMap<String, ByPath>,
+    /// At most one directory scan, even if a library drive stops responding.
+    lookup: Option<(String, Receiver<Option<String>>)>,
 }
 
 /// More executables than anyone switches between in a session; past it the cache starts over.
 const PATHS_KEPT: usize = 64;
 
 impl Tracker {
-    pub fn update(&mut self, window: Option<Foreground>, now: Instant) {
-        self.seen = Some(match &window {
-            None => Seen::Other,
-            Some(app) => {
-                if self.paths.len() >= PATHS_KEPT && !self.paths.contains_key(&app.exe) {
-                    self.paths.clear();
+    fn poll_lookup(&mut self) {
+        let Some((exe, receiver)) = &self.lookup else { return };
+        match receiver.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(Some(name)) => {
+                let name = naming::clean(&name);
+                if let Some(path) = self.paths.get_mut(exe).filter(|_| !name.is_empty()) {
+                    // A late reply can refine the last game's folder after an alt-tab.
+                    // It must never change which game was last, or when it was seen.
+                    if exe == &self.last_exe {
+                        if let Some((last, _)) = &mut self.last {
+                            if path.named.as_ref() == Some(last) {
+                                last.clone_from(&name);
+                            }
+                        }
+                    }
+                    path.named = Some(name);
                 }
-                let path = self.paths.entry(app.exe.clone()).or_insert_with(|| by_path(&app.exe));
-                identify_with(app, path)
+            }
+            _ => {}
+        }
+        self.lookup = None;
+    }
+
+    fn identify_cached(&mut self, app: &Foreground) -> Seen {
+        if let Some(path) = self.paths.get(&app.exe) {
+            return identify_with(app, path);
+        }
+        let mut cache = true;
+        let path = by_path(&app.exe, |steamapps, dir| {
+            if self.lookup.is_some() {
+                cache = false; // try this game once the previous lookup finishes
+                return None;
+            }
+            let (tx, rx) = mpsc::channel();
+            let (steamapps, dir) = (steamapps.to_path_buf(), dir.to_owned());
+            std::thread::Builder::new().name("game name".into()).spawn(move || {
+                let _ = tx.send(manifest_name(&steamapps, &dir));
+            }).ok()?;
+            // Give a warm library a chance to answer immediately. Otherwise use the
+            // install folder until the next poll, keeping the engine heartbeat running.
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(name) => name,
+                Err(RecvTimeoutError::Timeout) => {
+                    self.lookup = Some((app.exe.clone(), rx));
+                    None
+                }
+                Err(RecvTimeoutError::Disconnected) => None,
             }
         });
-        match self.seen.as_ref() {
-            Some(Seen::Game(name)) => self.last = Some((name.clone(), now)),
-            Some(Seen::Tape) => {
+        let seen = identify_with(app, &path);
+        if cache {
+            if self.paths.len() >= PATHS_KEPT {
+                self.paths.clear();
+            }
+            self.paths.insert(app.exe.clone(), path);
+        }
+        seen
+    }
+
+    pub fn update(&mut self, window: Option<Foreground>, now: Instant) {
+        self.poll_lookup();
+        let Some(app) = window else { return };
+        match self.identify_cached(&app) {
+            Seen::Game(name) => {
+                self.last = Some((name, now));
+                self.last_exe = app.exe;
+            }
+            Seen::Tape => {
                 if let Some(last) = &mut self.last {
                     last.1 = now;
                 }
             }
-            _ => {}
+            Seen::Other => {}
         }
     }
 
@@ -198,7 +256,7 @@ impl Tracker {
 
 /// ...\steamapps\common\<install dir>\...\game.exe. Steam's manifests hold the store name, which
 /// can differ a lot from the folder ("Counter-Strike Global Offensive" is now Counter-Strike 2).
-fn steam_game(exe: &str, parts: &[&str]) -> Option<String> {
+fn steam_game(exe: &str, parts: &[&str], lookup: impl FnOnce(&Path, &str) -> Option<String>) -> Option<String> {
     let at = parts.windows(3).position(|w| w[0].eq_ignore_ascii_case("steamapps") && w[1].eq_ignore_ascii_case("common"))?;
     let dir = *parts.get(at + 2)?;
     // Past the install folder there must be a file, or this is just the folder itself.
@@ -207,7 +265,7 @@ fn steam_game(exe: &str, parts: &[&str]) -> Option<String> {
         return None;
     }
     let steamapps = Path::new(exe).ancestors().find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("steamapps")));
-    Some(steamapps.and_then(|p| manifest_name(p, dir)).unwrap_or_else(|| dir.to_string()))
+    Some(steamapps.and_then(|p| lookup(p, dir)).unwrap_or_else(|| dir.to_string()))
 }
 
 fn library_game(parts: &[&str]) -> Option<String> {
@@ -371,6 +429,12 @@ mod tests {
         let now = Instant::now();
         let mut tracker = Tracker::default();
         tracker.update(at("Dota 2 - 0:01"), now);
+        let started = Instant::now();
+        while tracker.lookup.is_some() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            tracker.update(at("Dota 2 - 0:01"), now);
+        }
         // With the manifest gone, a fresh look would fall back to the folder name.
         fs::remove_file(&manifest).unwrap();
         tracker.update(at("Dota 2 - 0:02"), now);
@@ -379,6 +443,24 @@ mod tests {
         assert_eq!(tracker.game(Duration::from_secs(1), now), "Dota 2");
         assert_eq!(identify(&at("x").unwrap()), game("dota 2 beta"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_old_manifest_cannot_rename_a_new_game_or_extend_its_age() {
+        let now = Instant::now();
+        let mut tracker = Tracker::default();
+        let exe = r"C:\steamapps\common\beta\game.exe".to_owned();
+        tracker.paths.insert(exe.clone(), by_path(&exe, |_, _| None));
+        tracker.update(window(&exe), now);
+        let (tx, rx) = mpsc::channel();
+        tracker.lookup = Some((exe.clone(), rx));
+        tracker.update(window("cs2.exe"), now);
+        tx.send(Some("Store Name".into())).unwrap();
+        tracker.update(None, now + Duration::from_secs(5));
+        assert_eq!(tracker.last(), Some("Counter-Strike 2"));
+        assert_eq!(tracker.game(Duration::from_secs(1), now + Duration::from_secs(5)), DESKTOP);
+        tracker.update(window(&exe), now + Duration::from_secs(6));
+        assert_eq!(tracker.last(), Some("Store Name"));
     }
 
     #[test]

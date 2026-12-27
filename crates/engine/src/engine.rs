@@ -12,7 +12,7 @@ use tape_core::ipc::{AudioSource, Command, Event, Monitor, MonitorReplay, Qualit
 use tape_core::naming::{self, ClipKind};
 use tape_core::record::Finished;
 use tape_core::settings::{Settings, NO_DEVICE};
-use tape_core::sink::Sink;
+use tape_core::sink::{Clip, Sink, AUDIO_WAIT};
 
 use crate::backend::{AudioContext, AudioShared, Backend, Clock, Sinks, VideoContext, VideoStats};
 use crate::log;
@@ -23,9 +23,8 @@ const STATUS_EVERY: Duration = Duration::from_millis(500);
 /// How long the video thread may go without a sign of life. Past this it is stuck inside a
 /// driver call. The engine stops reporting, and the host replaces the process.
 const HANG_LIMIT_MS: u64 = 8000;
-/// Longest a save waits for the sound of its last frames, which leaves the mixer at least 150 ms
-/// (up to 450 ms with the mic delay) after the picture.
-const CLIP_AUDIO_WAIT: Duration = Duration::from_millis(600);
+/// A stalled drive mustn't leave an unlimited number of threads holding replay packets.
+const MAX_CLIP_SAVES: usize = 4;
 /// Share of physical RAM the replay buffer may use, however long and high-bitrate it is set.
 const REPLAY_RAM_SHARE: f64 = 0.4;
 /// A recording belongs to the game that was in front this recently.
@@ -45,6 +44,7 @@ const HEALTHY: Duration = Duration::from_secs(30);
 struct Worker {
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
+    stopping: Option<Instant>,
 }
 
 impl Worker {
@@ -88,7 +88,12 @@ impl Worker {
                 }
             })
             .expect("spawn pipeline thread");
-        Worker { stop, thread }
+        Worker { stop, thread, stopping: None }
+    }
+
+    fn request_stop(&mut self) {
+        self.stopping.get_or_insert_with(Instant::now);
+        self.stop.store(true, Ordering::Relaxed);
     }
 
     fn stop(self) {
@@ -133,6 +138,16 @@ struct Target {
     end: i64,
 }
 
+impl Target {
+    fn snapshot(&self, seconds: u32) -> Result<Clip, String> {
+        match self.sink.clip_until(seconds, self.end) {
+            Some(clip) => Ok(clip),
+            None if self.sink.replay_seconds() > 0.0 => Err("Nothing new since the last clip".into()),
+            None => Err("Nothing has been buffered yet".into()),
+        }
+    }
+}
+
 struct Engine {
     backend: Arc<dyn Backend>,
     /// What's running: `requested` with the current game's replay length and bitrate, less any
@@ -144,6 +159,8 @@ struct Engine {
     game: Option<String>,
     /// Encoder settings changed during a recording, to apply from `requested` when it stops.
     deferred: bool,
+    /// A restart requested before the previous file's mixer can switch settings.
+    queued_recording: Option<PathBuf>,
     /// Live bitrate for the video thread, see `VideoContext::bitrate_mbps`.
     bitrate: Arc<AtomicU32>,
     sink: Arc<Sink>,
@@ -157,6 +174,7 @@ struct Engine {
     ram_limit: Option<usize>,
     clock: Clock,
     events: Sender<Event>,
+    saves: Vec<JoinHandle<()>>,
     video: Option<Worker>,
     audio: Option<Worker>,
     stats: Arc<VideoStats>,
@@ -178,6 +196,10 @@ struct Engine {
 impl Engine {
     fn wants_pipeline(&self) -> bool {
         self.configured && (self.settings.replay || self.sink.is_recording())
+    }
+
+    fn ready_to_apply(&self) -> bool {
+        self.deferred && !self.sink.is_recording() && !self.sink.draining_audio()
     }
 
     fn folder(&self) -> PathBuf {
@@ -325,13 +347,41 @@ impl Engine {
     }
 
     fn reconcile(&mut self) {
-        if self.wants_pipeline() {
-            self.start_pipeline();
-        } else {
-            self.stop_audio();
+        self.reconcile_main();
+        self.reconcile_extras();
+    }
+
+    /// An idle pipeline can stop asynchronously. Joining a stuck driver here would keep the
+    /// engine from finishing the recording or responding to a shutdown. A quick restart reuses
+    /// the mixer while it drains, and waits for any retiring worker before starting its successor.
+    fn reconcile_main(&mut self) {
+        if self.video.as_ref().is_some_and(|w| w.thread.is_finished()) {
             self.stop_video();
         }
-        self.reconcile_extras();
+        if self.audio.as_ref().is_some_and(|w| w.thread.is_finished()) {
+            self.stop_audio();
+        }
+        let (stop_video, stop_audio) = if self.ready_to_apply() {
+            // Retire changed workers before applying the settings, so even a hung driver
+            // can't block the stop command or the old file's completion event.
+            let new = self.requested.for_game(self.game.as_deref());
+            (new.restarts_video(&self.settings), new.audio_differs(&self.settings))
+        } else if self.wants_pipeline() {
+            self.start_pipeline();
+            return;
+        } else {
+            (true, !self.sink.draining_audio())
+        };
+        if stop_video {
+            if let Some(video) = &mut self.video {
+                video.request_stop();
+            }
+        }
+        if stop_audio {
+            if let Some(audio) = &mut self.audio {
+                audio.request_stop();
+            }
+        }
     }
 
     /// Starts and stops the other monitors' pipelines to match the settings. A monitor dropped
@@ -395,7 +445,7 @@ impl Engine {
         self.configured = true;
         // Cheap, and the main monitor's id and every name come from it.
         self.monitors = self.backend.monitors();
-        if self.sink.is_recording() && (restart_video || retune || restart_audio) {
+        if (restart_video || retune || restart_audio) && (self.sink.is_recording() || self.sink.draining_audio() || self.stopping()) {
             // A change like this would split the file. It waits for the recording to end;
             // everything else (folder, volumes, replay length) applies now.
             let mut now = new.clone();
@@ -480,13 +530,17 @@ impl Engine {
             let _ = self.events.send(failed(message));
             return;
         }
+        self.saves.retain(|job| !job.is_finished());
+        if self.saves.len() >= MAX_CLIP_SAVES {
+            let _ = self.events.send(failed("Too many clips are still saving. Try again in a moment.".into()));
+            return;
+        }
         // Fixed first, so every monitor's clip ends at the same moment: its newest frame now. The
         // next clip of each starts at the keyframe this asks for.
         let ends: Vec<i64> = sinks.iter().map(|(_, _, sink)| sink.clip_end()).collect();
         // Anything played in the last `seconds` is in the clip.
         let game = self.game_for(Duration::from_secs(seconds as u64));
         let (folder, when) = (self.folder(), chrono::Local::now());
-        let several = sinks.len() > 1;
         let targets: Vec<Target> = sinks
             .into_iter()
             .zip(ends)
@@ -498,58 +552,50 @@ impl Engine {
             })
             .collect();
         let events = self.events.clone();
-        thread::spawn(move || {
-            let deadline = Instant::now() + CLIP_AUDIO_WAIT;
+        let job = thread::Builder::new().name("save clip".into()).spawn(move || {
+            let deadline = Instant::now() + AUDIO_WAIT;
             while !targets.iter().all(|t| t.sink.audio_caught_up(t.end)) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(10));
             }
-            // The first clip saved answers the request; the others come as extras.
-            let mut answered = false;
-            let mut failures = Vec::new();
-            for t in &targets {
-                // Looks at the disk, which can take seconds to wake up. On the engine's thread that
-                // would hold up the status, and the host would replace the engine as hung.
-                let path = naming::output_path(&folder, &game, ClipKind::Replay, when, t.tag.as_deref());
-                match save_one(t, &path, seconds) {
-                    Ok((path, bytes)) => {
-                        let _ = events.send(Event::Saved { kind: SavedKind::Clip, path, bytes, request, part: false, extra: answered });
-                        answered = true;
-                    }
-                    Err(message) => failures.push(if several { format!("{}: {message}", t.label) } else { message }),
-                }
-            }
-            for message in failures {
-                // Once one clip is saved the save worked, and the rest are only reported.
-                let event = if answered { Event::Error { message, clip: false, stopped: false, request: 0 } } else { failed(message) };
-                answered = true;
-                let _ = events.send(event);
-            }
+            save_clips(targets, seconds, request, &events, |tag, clip| {
+                let path = naming::output_path(&folder, &game, ClipKind::Replay, when, tag);
+                let bytes = write_file(&path, clip)?;
+                log!("saved clip {} ({bytes} bytes)", path.display());
+                Ok((path.display().to_string(), bytes))
+            });
         });
+        match job {
+            Ok(job) => self.saves.push(job),
+            Err(e) => {
+                let _ = self.events.send(failed(format!("Couldn't start saving the clip: {e}")));
+            }
+        }
     }
 
     fn start_recording(&mut self) {
-        if !self.sink.is_recording() {
+        if !self.sink.is_recording() && self.queued_recording.is_none() {
             let game = self.game_for(RECENT_GAME);
-            let path = naming::output_path(&self.folder(), &game, ClipKind::Recording, chrono::Local::now(), None);
-            self.sink.start_recording(path);
-            self.reconcile();
+            let name = naming::file_name(&game, ClipKind::Recording, chrono::Local::now(), None);
+            let path = self.folder().join(&game).join(name);
+            if self.deferred {
+                self.queued_recording = Some(path);
+            } else {
+                self.sink.start_recording(path);
+                self.reconcile();
+            }
         }
     }
 
     /// The file is finished on a thread of its own and reported by `poll`: on a slow disk that
     /// takes longer than the host waits for a status before it calls the engine hung.
     fn stop_recording(&mut self) {
-        let was_recording = self.sink.is_recording();
+        let was_recording = self.queued_recording.take().is_some() || self.sink.is_recording();
         if !self.sink.end_recording() && was_recording {
             // Still waiting for its first frame, so there's no file and nothing else to say so.
             log!("recording stopped before capture started");
             let message = "Nothing was recorded, because capture hadn't started yet".to_string();
             let _ = self.events.send(Event::Error { message, clip: false, stopped: false, request: 0 });
         }
-        if std::mem::take(&mut self.deferred) {
-            self.configure(self.requested.clone());
-        }
-        self.reconcile();
     }
 
     /// `part`: the recording goes on in a file split off from this one, rather than having ended.
@@ -573,7 +619,12 @@ impl Engine {
     fn hung(&self) -> bool {
         let now_ms = self.clock.now_us() as u64 / 1000;
         let stuck = |stats: &VideoStats| now_ms.saturating_sub(stats.beat_ms.load(Ordering::Relaxed)) > HANG_LIMIT_MS;
-        (self.video.is_some() && stuck(&self.stats)) || self.extras.iter().any(|e| e.video.is_some() && stuck(&e.stats))
+        let audio_stuck = self.audio.as_ref().and_then(|a| a.stopping).is_some_and(|at| at.elapsed() > Duration::from_millis(HANG_LIMIT_MS));
+        audio_stuck || (self.video.is_some() && stuck(&self.stats)) || self.extras.iter().any(|e| e.video.is_some() && stuck(&e.stats))
+    }
+
+    fn stopping(&self) -> bool {
+        self.video.as_ref().is_some_and(|w| w.stopping.is_some()) || self.audio.as_ref().is_some_and(|w| w.stopping.is_some())
     }
 
     fn poll(&mut self) {
@@ -592,6 +643,16 @@ impl Engine {
             }
             let _ = self.events.send(Event::Error { message, clip: false, stopped: true, request: 0 });
             self.stop_recording();
+        }
+        self.reconcile_main();
+        if self.ready_to_apply() && !self.stopping() {
+            self.configure(self.requested.clone());
+        }
+        if !self.deferred {
+            if let Some(path) = self.queued_recording.take() {
+                self.sink.start_recording(path);
+                self.reconcile();
+            }
         }
     }
 
@@ -645,10 +706,10 @@ impl Engine {
             clip_seconds: self.sink.clip_seconds() as f32,
             replay_target: self.settings.replay_seconds,
             replay_bytes: self.sink.replay_bytes() as u64,
-            recording: self.sink.is_recording(),
+            recording: self.sink.is_recording() || self.queued_recording.is_some(),
             recording_seconds: rec.micros as f32 / 1e6,
             recording_bytes: rec.bytes,
-            recording_path: rec.path.map(|p| p.display().to_string()),
+            recording_path: rec.path.as_ref().or(self.queued_recording.as_ref()).map(|p| p.display().to_string()),
             finishing: self.sink.finishing_paths().iter().map(|p| p.display().to_string()).collect(),
             restarts: self.restarts.load(Ordering::Relaxed),
             game: self.games.game(RECENT_GAME, Instant::now()),
@@ -676,22 +737,40 @@ impl Engine {
     }
 }
 
-/// One monitor's clip of a save: the path and size written, or why not.
-fn save_one(t: &Target, path: &Path, seconds: u32) -> Result<(String, u64), String> {
-    match t.sink.clip_until(seconds, t.end) {
-        None if t.sink.replay_seconds() > 0.0 => Err("Nothing new since the last clip".into()),
-        None => Err("Nothing has been buffered yet".into()),
-        Some(clip) => match write_file(path, &clip) {
-            Ok(bytes) => {
-                log!("saved clip {} ({bytes} bytes)", path.display());
-                Ok((path.display().to_string(), bytes))
-            }
-            Err(e) => {
+fn save_clips(
+    targets: Vec<Target>,
+    seconds: u32,
+    request: u64,
+    events: &Sender<Event>,
+    mut write: impl FnMut(Option<&str>, &Clip) -> Result<(String, u64), String>,
+) {
+    // Even looking up the first file name can take long enough to evict the other monitors'
+    // footage. Take references to every clip first, locking just one sink at a time.
+    let clips: Vec<_> = targets.iter().map(|t| t.snapshot(seconds)).collect();
+    let several = targets.len() > 1;
+    let mut answered = false;
+    let mut failures = Vec::new();
+    // Write one file at a time and release its packets as soon as it's done.
+    for (t, clip) in targets.into_iter().zip(clips) {
+        let result = clip.and_then(|clip| {
+            write(t.tag.as_deref(), &clip).map_err(|e| {
                 log!("clip failed: {e}");
                 t.sink.clip_failed(&clip);
-                Err(format!("Couldn't save the clip: {e}"))
+                format!("Couldn't save the clip: {e}")
+            })
+        });
+        match result {
+            Ok((path, bytes)) => {
+                let _ = events.send(Event::Saved { kind: SavedKind::Clip, path, bytes, request, part: false, extra: answered });
+                answered = true;
             }
-        },
+            Err(message) => failures.push(if several { format!("{}: {message}", t.label) } else { message }),
+        }
+    }
+    // Only the first success (or, failing that, the first error) answers the request.
+    for message in failures {
+        let _ = events.send(Event::Error { message, clip: !answered, stopped: false, request: if answered { 0 } else { request } });
+        answered = true;
     }
 }
 
@@ -713,13 +792,15 @@ fn total_ram_bytes() -> Option<u64> {
 
 /// Writes under a temporary name, so a half-written clip never appears as a playable file. It's on
 /// the disk before it gets its real name, or a power cut could leave that name on an empty file.
-fn write_file(path: &Path, clip: &tape_core::sink::Clip) -> Result<u64, String> {
+fn write_file(path: &Path, clip: &Clip) -> Result<u64, String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let part = path.with_extension("part");
+    // A concurrent save of the same name owns its own temporary file. Never
+    // truncate or remove that file when acquiring the name fails.
+    let file = std::fs::File::create_new(&part).map_err(|e| e.to_string())?;
     let write = || -> std::io::Result<u64> {
-        let file = std::fs::File::create(&part)?;
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
         let bytes = clip.write_to(&mut writer)?;
         writer.into_inner().map_err(|e| e.into_error())?.sync_all()?;
@@ -787,9 +868,11 @@ pub fn run(backend: Arc<dyn Backend>, input: impl BufRead + Send + 'static, mut 
         requested: settings.clone(),
         game: None,
         deferred: false,
+        queued_recording: None,
         bitrate: Arc::new(AtomicU32::new(settings.bitrate_mbps)),
         clock: Clock::new(),
         events: events.clone(),
+        saves: Vec::new(),
         video: None,
         audio: None,
         stats: Arc::default(),
@@ -816,7 +899,11 @@ pub fn run(backend: Arc<dyn Backend>, input: impl BufRead + Send + 'static, mut 
 
     let mut next_status = Instant::now();
     loop {
-        let wait = next_status.saturating_duration_since(Instant::now());
+        let mut wait = next_status.saturating_duration_since(Instant::now());
+        if engine.sink.draining_audio() || engine.stopping() {
+            // Enforce the mixer deadline and pick up a quick restart between status reports.
+            wait = wait.min(Duration::from_millis(10));
+        }
         match commands_rx.recv_timeout(wait) {
             Ok(Command::Configure { settings }) => engine.configure(*settings),
             Ok(Command::SaveClip { seconds, request, monitors }) => engine.save_clip(seconds, request, monitors),
@@ -865,7 +952,7 @@ pub fn run(backend: Arc<dyn Backend>, input: impl BufRead + Send + 'static, mut 
             next_status = Instant::now() + STATUS_EVERY;
             if engine.hung() {
                 // Silence is the signal: the host replaces this process.
-                log!("video thread has stopped responding");
+                log!("capture thread has stopped responding");
             } else {
                 let status = engine.status();
                 let _ = events.send(Event::Status { status: Box::new(status) });
@@ -893,4 +980,69 @@ pub fn run(backend: Arc<dyn Backend>, input: impl BufRead + Send + 'static, mut 
     drop(events);
     let _ = writer.join();
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tape_core::packet::{Codec, VideoFormat};
+
+    fn fill(sink: &Sink, frames: std::ops::Range<i64>) {
+        let format = VideoFormat { codec: Codec::H264, width: 16, height: 16, fps: 10, config: vec![1] };
+        for pts in frames {
+            sink.video(&format, pts, pts % 10 == 0, vec![1]);
+        }
+    }
+
+    fn target(sink: &Arc<Sink>, tag: Option<&str>) -> Target {
+        Target { label: tag.unwrap_or("Monitor 1").into(), sink: sink.clone(), tag: tag.map(str::to_owned), end: sink.clip_end() }
+    }
+
+    #[test]
+    fn every_monitors_clip_is_frozen_before_the_first_write() {
+        let (main, other) = (Sink::new(true, 5), Sink::new(true, 5));
+        fill(&main, 0..50);
+        fill(&other, 0..50);
+        let (tx, rx) = channel();
+        let targets = vec![target(&main, None), target(&other, Some("Monitor 2"))];
+        save_clips(targets, 5, 7, &tx, |tag, clip| {
+            assert_eq!(clip.packets().map(|p| p.pts).collect::<Vec<_>>(), (0..50).collect::<Vec<_>>());
+            if tag.is_none() {
+                // The first disk operation lasts longer than the other ring retains.
+                fill(&other, 50..150);
+                assert!(other.clip_until(5, 4_900_000).is_none());
+                return Err("write failed".into());
+            }
+            assert_eq!(tag, Some("Monitor 2"));
+            Ok(("other.mp4".into(), 42))
+        });
+        assert!(matches!(rx.try_recv(), Ok(Event::Saved { request: 7, extra: false, bytes: 42, .. })));
+        assert!(matches!(rx.try_recv(), Ok(Event::Error { message, clip: false, request: 0, .. }) if message.contains("Monitor 1: Couldn't save")));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(main.clip(5).unwrap().packets().count(), 50, "the failed write must restore its cut");
+    }
+
+    #[test]
+    fn a_failed_monitor_does_not_undo_another_monitors_cut() {
+        let (main, other) = (Sink::new(true, 5), Sink::new(true, 5));
+        fill(&main, 0..30);
+        fill(&other, 0..30);
+        let (tx, rx) = channel();
+        let targets = vec![target(&main, None), target(&other, Some("Monitor 2"))];
+        save_clips(targets, 5, 8, &tx, |tag, _| match tag {
+            None => Ok(("main.mp4".into(), 42)),
+            Some(_) => Err("write failed".into()),
+        });
+        fill(&main, 30..50);
+        fill(&other, 30..50);
+        assert_eq!(main.clip(5).unwrap().packets().next().unwrap().pts, 30);
+        assert_eq!(other.clip(5).unwrap().packets().next().unwrap().pts, 0);
+        let targets = vec![target(&main, None), target(&other, Some("Monitor 2"))];
+        save_clips(targets, 5, 9, &tx, |_, _| panic!("no new footage"));
+        assert!(matches!(rx.try_recv(), Ok(Event::Saved { request: 8, extra: false, .. })));
+        assert!(matches!(rx.try_recv(), Ok(Event::Error { clip: false, request: 0, .. })));
+        assert!(matches!(rx.try_recv(), Ok(Event::Error { clip: true, request: 9, .. })));
+        assert!(matches!(rx.try_recv(), Ok(Event::Error { clip: false, request: 0, .. })));
+        assert!(rx.try_recv().is_err());
+    }
 }

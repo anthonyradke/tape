@@ -4,15 +4,18 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use crate::packet::{AudioFormat, Packet, Tracks, VideoFormat};
-use crate::record::{Finished, Recorder};
-use crate::ring::Ring;
+use crate::packet::{to_micros, AudioFormat, Packet, Tracks, VideoFormat, AAC_FRAME, AUDIO_RATE};
+use crate::record::{Finished, Input, Recorder, Writer};
+use crate::ring::{Ring, Snapshot};
+
+/// The mixer trails the picture by 150 to 450 ms, plus the AAC encoder's delay.
+pub const AUDIO_WAIT: Duration = Duration::from_millis(600);
 
 pub struct Clip {
     pub tracks: Tracks,
-    pub packets: Vec<Packet>,
+    packets: Snapshot,
     /// Last video tick included, even when the picture hasn't changed for a while.
     end_us: i64,
     /// Where the clip before it ended, put back by `Sink::clip_failed` if this one isn't saved.
@@ -22,8 +25,13 @@ pub struct Clip {
 }
 
 impl Clip {
+    /// Read the saved interval after releasing the capture lock.
+    pub fn packets(&self) -> impl DoubleEndedIterator<Item = &Packet> {
+        self.packets.iter()
+    }
+
     pub fn write_to(&self, out: impl std::io::Write) -> std::io::Result<u64> {
-        crate::mp4::write_clip_until(out, &self.tracks, &self.packets, Some(self.end_us))
+        crate::mp4::write_clip_until(out, &self.tracks, self.packets(), Some(self.end_us))
     }
 }
 
@@ -39,8 +47,18 @@ struct Active {
     started_us: i64,
 }
 
+/// Only the sound of frames already recorded may still go to this file.
+struct AudioDrain {
+    input: Input,
+    end_us: i64,
+    deadline: Instant,
+}
+
 struct Inner {
     audio: Vec<AudioFormat>,
+    /// End of the last AAC frame on each track, even with the replay ring off.
+    audio_end_us: Vec<i64>,
+    draining: Vec<AudioDrain>,
     tracks: Option<Tracks>,
     ring: Ring,
     replay: bool,
@@ -50,12 +68,32 @@ struct Inner {
     pending: Option<PathBuf>,
     newest_video_us: i64,
     /// Files ended by a parameter change, finishing on threads of their own.
-    finishing: Vec<(PathBuf, JoinHandle<Finished>)>,
+    finishing: Vec<Writer>,
     finished: Vec<Finished>,
     /// Recordings stopped by `end_recording`, likewise.
-    ending: Vec<(PathBuf, JoinHandle<Finished>)>,
+    ending: Vec<Writer>,
     ended: Vec<Finished>,
     failure: Option<String>,
+}
+
+impl Inner {
+    fn end_recording(&mut self, now: Instant) -> Option<Writer> {
+        self.pending = None;
+        let active = self.active.take()?;
+        let failed = active.recorder.failure().is_some();
+        let (input, writer) = active.recorder.into_parts();
+        if let Some(tracks) = &self.tracks {
+            let end_us = self.newest_video_us + 1_000_000 / tracks.video.fps as i64;
+            if !failed && self.audio_end_us.iter().any(|&us| us < end_us) {
+                self.draining.push(AudioDrain { input, end_us, deadline: now + AUDIO_WAIT });
+            }
+        }
+        Some(writer)
+    }
+
+    fn expire_audio(&mut self, now: Instant) {
+        self.draining.retain(|d| now < d.deadline);
+    }
 }
 
 pub struct Sink {
@@ -72,6 +110,8 @@ impl Sink {
         Arc::new(Sink {
             inner: Mutex::new(Inner {
                 audio: Vec::new(),
+                audio_end_us: Vec::new(),
+                draining: Vec::new(),
                 tracks: None,
                 ring: Ring::new(seconds),
                 replay,
@@ -126,6 +166,9 @@ impl Sink {
         if s.audio == audio {
             return;
         }
+        // Packets from a different set of tracks can't finish the old file.
+        s.draining.clear();
+        s.audio_end_us = vec![i64::MIN; audio.len()];
         s.audio = audio;
         // Video's next keyframe rebuilds the tracks with the new list.
         s.tracks = None;
@@ -140,7 +183,7 @@ impl Sink {
             return false;
         }
         let Some(tracks) = &s.tracks else { return false };
-        let us = crate::packet::to_micros(pts, tracks.video.fps);
+        let us = to_micros(pts, tracks.video.fps);
         s.newest_video_us = us;
         s.ring.hold_video(us);
         self.frames.fetch_add(1, Ordering::Relaxed);
@@ -156,22 +199,15 @@ impl Sink {
             if !key {
                 return; // nothing can start before a keyframe
             }
-            let split = s.tracks.is_some() || s.active.is_some();
+            // The old tracks still describe the last picture here. A video-only
+            // format change leaves the same mixer feeding the tail of this part.
+            if s.active.is_some() {
+                let writer = s.end_recording(Instant::now()).unwrap();
+                s.pending = Some(continued(writer.path()));
+                s.finishing.push(writer);
+            }
             s.tracks = Some(Tracks { video: format.clone(), audio: s.audio.clone() });
             s.ring.clear();
-            if split {
-                // Different stream parameters can't share a file: end it and go on in a new one.
-                // Finishing drains the queue and writes the index, which takes as long as the disk
-                // needs; the video thread can't wait for that, so it happens on a thread of its own.
-                if let Some(active) = s.active.take() {
-                    let path = active.recorder.path().to_path_buf();
-                    s.pending.get_or_insert(continued(&path));
-                    match finish_in_background(active.recorder) {
-                        Ok(handle) => s.finishing.push(handle),
-                        Err(finished) => s.finished.push(finished),
-                    }
-                }
-            }
         }
         let tracks = s.tracks.as_ref().unwrap();
         let packet = Packet { track: 0, pts, key, data: Arc::new(data) };
@@ -204,6 +240,20 @@ impl Sink {
             return;
         }
         let packet = Packet { track: track as u8 + 1, pts, key: true, data: Arc::new(data) };
+        s.audio_end_us[track] = to_micros(pts + AAC_FRAME as i64, AUDIO_RATE);
+        if !s.draining.is_empty() {
+            let now = Instant::now();
+            let us = packet.micros(AUDIO_RATE);
+            s.draining.retain(|d| {
+                if now >= d.deadline {
+                    return false;
+                }
+                if us < d.end_us {
+                    d.input.push(packet.clone());
+                }
+                s.audio_end_us.iter().any(|&end| end < d.end_us)
+            });
+        }
         if let Some(active) = &s.active {
             active.recorder.push(packet.clone());
         }
@@ -224,20 +274,31 @@ impl Sink {
     /// change or `end_recording` ended, so none is left unfinished when the engine stops; those are
     /// reported by `take_finished` and `take_ended`.
     pub fn stop_recording(&self) -> Option<Finished> {
-        let (active, finishing, ending) = {
+        let (active, finishing, ending, until) = {
             let mut s = self.inner.lock().unwrap();
-            s.pending = None;
-            (s.active.take(), std::mem::take(&mut s.finishing), std::mem::take(&mut s.ending))
+            let now = Instant::now();
+            (s.end_recording(now), std::mem::take(&mut s.finishing), std::mem::take(&mut s.ending), now + AUDIO_WAIT)
         };
+        // Shutdown keeps the mixer running, but never waits indefinitely for a driver.
+        loop {
+            let mut s = self.inner.lock().unwrap();
+            let now = Instant::now();
+            s.expire_audio(now);
+            if s.draining.is_empty() || now >= until {
+                break;
+            }
+            drop(s);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // Outside the lock: finishing a long recording takes a moment, and capture runs throughout.
-        let done: Vec<Finished> = finishing.into_iter().map(joined).collect();
-        let ended: Vec<Finished> = ending.into_iter().map(joined).collect();
+        let done: Vec<Finished> = finishing.into_iter().map(Writer::join).collect();
+        let ended: Vec<Finished> = ending.into_iter().map(Writer::join).collect();
         {
             let mut s = self.inner.lock().unwrap();
             s.finished.extend(done);
             s.ended.extend(ended);
         }
-        active.map(|a| a.recorder.finish())
+        active.map(Writer::join)
     }
 
     /// Stops the recording without waiting: the queue drains and the index is written on a thread
@@ -245,26 +306,30 @@ impl Sink {
     /// reporting. `take_ended` hands it over once it's done. False if nothing was recording.
     pub fn end_recording(&self) -> bool {
         let mut s = self.inner.lock().unwrap();
-        s.pending = None;
-        let Some(active) = s.active.take() else { return false };
-        match finish_in_background(active.recorder) {
-            Ok(handle) => s.ending.push(handle),
-            Err(finished) => s.ended.push(finished),
-        }
+        let Some(writer) = s.end_recording(Instant::now()) else { return false };
+        s.ending.push(writer);
         true
+    }
+
+    /// Whether a stopped recording still needs the mixer. A stalled source can't hold it open.
+    pub fn draining_audio(&self) -> bool {
+        let mut s = self.inner.lock().unwrap();
+        s.expire_audio(Instant::now());
+        !s.draining.is_empty()
     }
 
     /// Recordings `end_recording` stopped that are finished now.
     pub fn take_ended(&self) -> Vec<Finished> {
         let mut s = self.inner.lock().unwrap();
         let s = &mut *s;
+        s.expire_audio(Instant::now());
         take_done(&mut s.ending, &mut s.ended)
     }
 
     /// Files still being finished, split or stopped. Nothing else may touch them yet.
     pub fn finishing_paths(&self) -> Vec<PathBuf> {
         let s = self.inner.lock().unwrap();
-        s.finishing.iter().chain(&s.ending).map(|(path, _)| path.clone()).collect()
+        s.finishing.iter().chain(&s.ending).map(|w| w.path().to_path_buf()).collect()
     }
 
     /// A marker at the newest frame of the recording, which the file gets as a chapter. Returns
@@ -298,6 +363,7 @@ impl Sink {
     pub fn take_finished(&self) -> Vec<Finished> {
         let mut s = self.inner.lock().unwrap();
         let s = &mut *s;
+        s.expire_audio(Instant::now());
         take_done(&mut s.finishing, &mut s.finished)
     }
 
@@ -333,10 +399,7 @@ impl Sink {
     /// clip ended if that's more recent.
     pub fn clip_until(&self, seconds: u32, end: i64) -> Option<Clip> {
         let mut s = self.inner.lock().unwrap();
-        let packets = s.ring.snapshot_until(seconds, end);
-        if packets.is_empty() {
-            return None;
-        }
+        let packets = s.ring.freeze_until(seconds, end)?;
         let tracks = s.tracks.clone()?;
         let previous_cut = s.ring.cut_to(end);
         let cut = s.ring.cut_us().unwrap_or(end);
@@ -365,35 +428,13 @@ impl Sink {
     }
 }
 
-/// The handle, or the result straight away if no thread could be started.
-fn finish_in_background(recorder: Recorder) -> Result<(PathBuf, JoinHandle<Finished>), Finished> {
-    let path = recorder.path().to_path_buf();
-    let slot = Arc::new(Mutex::new(Some(recorder)));
-    let theirs = slot.clone();
-    let started = std::thread::Builder::new().name("finish recording".into()).spawn(move || {
-        let recorder = theirs.lock().unwrap().take().unwrap();
-        recorder.finish()
-    });
-    match started {
-        Ok(handle) => Ok((path, handle)),
-        Err(e) => match slot.lock().unwrap().take() {
-            Some(recorder) => Err(recorder.finish()),
-            None => Err(Finished { path, bytes: 0, error: Some(format!("couldn't finish the recording: {e}")) }),
-        },
-    }
-}
-
 /// What `finished` holds plus the threads in `running` that are done. Joining those is immediate.
-fn take_done(running: &mut Vec<(PathBuf, JoinHandle<Finished>)>, finished: &mut Vec<Finished>) -> Vec<Finished> {
-    let (done, still): (Vec<_>, Vec<_>) = std::mem::take(running).into_iter().partition(|(_, h)| h.is_finished());
+fn take_done(running: &mut Vec<Writer>, finished: &mut Vec<Finished>) -> Vec<Finished> {
+    let (done, still): (Vec<_>, Vec<_>) = std::mem::take(running).into_iter().partition(Writer::is_finished);
     *running = still;
     let mut out = std::mem::take(finished);
-    out.extend(done.into_iter().map(joined));
+    out.extend(done.into_iter().map(Writer::join));
     out
-}
-
-fn joined((path, handle): (PathBuf, JoinHandle<Finished>)) -> Finished {
-    handle.join().unwrap_or_else(|_| Finished { path, bytes: 0, error: Some("finishing the recording panicked".into()) })
 }
 
 /// "name.mp4" -> "name part 2.mp4", counting up from an existing "part N".
@@ -422,7 +463,7 @@ mod tests {
         sink.video(&format(1), 0, false, vec![1]);
         assert!(sink.clip(10).is_none());
         sink.video(&format(1), 1, true, vec![1]);
-        assert_eq!(sink.clip(10).unwrap().packets.len(), 1);
+        assert_eq!(sink.clip(10).unwrap().packets().count(), 1);
     }
 
     #[test]
@@ -439,7 +480,7 @@ mod tests {
         sink.video(&format(1), 0, true, vec![1]);
         sink.video(&format(1), 1, false, vec![1]);
         sink.video(&format(2), 2, true, vec![1]);
-        assert_eq!(sink.clip(10).unwrap().packets.len(), 1);
+        assert_eq!(sink.clip(10).unwrap().packets().count(), 1);
     }
 
     #[test]
@@ -450,7 +491,7 @@ mod tests {
             sink.video(&format(1), pts, false, vec![1]);
         }
         let first = sink.clip(10).unwrap();
-        assert_eq!(first.packets.len(), 30);
+        assert_eq!(first.packets().count(), 30);
         assert!(sink.take_keyframe_request());
         assert!(sink.clip(10).is_none());
         sink.video(&format(1), 30, true, vec![1]);
@@ -458,8 +499,8 @@ mod tests {
             sink.video(&format(1), pts, false, vec![1]);
         }
         let second = sink.clip(10).unwrap();
-        assert_eq!(second.packets[0].pts, 30);
-        assert_eq!(second.packets.len(), 20);
+        assert_eq!(second.packets().next().unwrap().pts, 30);
+        assert_eq!(second.packets().count(), 20);
     }
 
     #[test]
@@ -480,11 +521,11 @@ mod tests {
         sink.video(&format(1), 20, true, vec![2]);
         assert!(sink.hold_video(39));
         let first = sink.clip_until(10, end).unwrap();
-        assert_eq!(first.packets.len(), 1);
-        assert_eq!(first.packets[0].pts, 0);
+        assert_eq!(first.packets().count(), 1);
+        assert_eq!(first.packets().next().unwrap().pts, 0);
         let second = sink.clip(10).unwrap();
-        assert_eq!(second.packets.len(), 1);
-        assert_eq!(second.packets[0].pts, 20);
+        assert_eq!(second.packets().count(), 1);
+        assert_eq!(second.packets().next().unwrap().pts, 20);
     }
 
     #[test]
@@ -494,7 +535,7 @@ mod tests {
         let clip = sink.clip(10).unwrap();
         assert!(sink.clip(10).is_none());
         sink.clip_failed(&clip);
-        assert_eq!(sink.clip(10).unwrap().packets.len(), 1);
+        assert_eq!(sink.clip(10).unwrap().packets().count(), 1);
     }
 
     #[test]
@@ -554,7 +595,7 @@ mod tests {
         }
         assert!(failure.is_some_and(|m| m.contains("can't create")));
         sink.video(&format(1), 1, false, vec![0; 100]);
-        assert_eq!(sink.clip(10).unwrap().packets.len(), 2);
+        assert_eq!(sink.clip(10).unwrap().packets().count(), 2);
         let finished = sink.stop_recording().unwrap();
         assert_eq!((finished.path, finished.bytes), (path, 0));
         assert!(finished.error.is_some());
@@ -589,9 +630,9 @@ mod tests {
         }
         assert!(sink.audio_caught_up(end));
         let clip = sink.clip_until(10, end).unwrap();
-        let video: Vec<i64> = clip.packets.iter().filter(|p| p.track == 0).map(|p| p.pts).collect();
+        let video: Vec<i64> = clip.packets().filter(|p| p.track == 0).map(|p| p.pts).collect();
         assert_eq!(video, (0..30).collect::<Vec<_>>());
-        let last_audio = clip.packets.iter().rfind(|p| p.track == 1).unwrap();
+        let last_audio = clip.packets().rfind(|p| p.track == 1).unwrap();
         assert!(last_audio.micros(48_000) < 3_000_000 && last_audio.micros(48_000) + 21_334 >= 3_000_000);
     }
 
@@ -613,13 +654,13 @@ mod tests {
             sink.video(&format(1), pts, pts % 10 == 0, vec![1]);
         }
         let b = sink.clip(60).unwrap();
-        assert_eq!(b.packets[0].pts, 30);
+        assert_eq!(b.packets().next().unwrap().pts, 30);
         sink.clip_failed(&a);
         for pts in 60..90 {
             sink.video(&format(1), pts, pts % 10 == 0, vec![1]);
         }
         let c = sink.clip(60).unwrap();
-        assert_eq!(c.packets[0].pts, 60, "the clip after B must not repeat it");
+        assert_eq!(c.packets().next().unwrap().pts, 60, "the clip after B must not repeat it");
     }
 
     fn wait_finished(sink: &Sink) -> Vec<Finished> {
@@ -723,6 +764,7 @@ mod tests {
         }
         assert!(sink.end_recording());
         assert!(!sink.is_recording());
+        assert!(!sink.draining_audio(), "a video-only file has no mixer to wait for");
         let done = wait_ended(&sink);
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].path, dir.join("game.mp4"));
@@ -730,6 +772,104 @@ mod tests {
         assert!(!crate::mp4::repair::unfinished(&done[0].path));
         assert!(sink.finishing_paths().is_empty());
         assert!(sink.take_finished().is_empty(), "a stopped recording isn't a split part");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stop_keeps_each_tracks_last_aac_frame_across_a_quick_restart() {
+        let dir = std::env::temp_dir().join(format!("tape-sink-drain-{}", std::process::id()));
+        let sink = Sink::new(false, 10);
+        sink.set_audio([audio_format(), audio_format()].concat());
+        let first = dir.join("first.mp4");
+        sink.start_recording(first.clone());
+        for pts in 0..10 {
+            sink.video(&format(1), pts, pts == 0, vec![0x11; 32]);
+        }
+        for track in 0..2 {
+            sink.audio(track, 26 * 1024, vec![0x22; 32]);
+        }
+        assert!(sink.end_recording());
+        assert!(!sink.is_recording());
+        assert!(sink.draining_audio());
+        assert_eq!(sink.finishing_paths(), vec![first.clone()]);
+        assert!(sink.add_marker().is_none());
+
+        let second = dir.join("second.mp4");
+        sink.start_recording(second.clone());
+        sink.video(&format(1), 10, true, vec![0x33; 32]);
+        // The first file ends at sample 48000. The AAC frame starting at 47104 straddles it.
+        sink.audio(0, 47_104, vec![0x44; 32]);
+        assert!(sink.draining_audio(), "the mic is still behind");
+        sink.audio(0, 48_128, vec![0x55; 32]);
+        sink.audio(1, 47_104, vec![0x66; 32]);
+        assert!(!sink.draining_audio());
+        assert!(sink.is_recording());
+        assert_eq!(sink.replay_bytes(), 0);
+        for track in 0..2 {
+            sink.audio(track, 52_224, vec![0x77; 32]);
+        }
+        assert!(sink.end_recording());
+        assert!(!sink.draining_audio(), "both tracks already cover the last picture");
+        sink.stop_recording();
+        let done = sink.take_ended();
+        assert_eq!(done.len(), 2);
+        assert!(done.iter().all(|f| f.error.is_none()), "{done:?}");
+        let contains = |bytes: &[u8], tag| bytes.windows(32).any(|w| w == [tag; 32]);
+        let a = std::fs::read(first).unwrap();
+        let b = std::fs::read(second).unwrap();
+        for tag in [0x11, 0x22, 0x44, 0x66] {
+            assert!(contains(&a, tag) && !contains(&b, tag), "{tag:x}");
+        }
+        for tag in [0x33, 0x55, 0x77] {
+            assert!(contains(&b, tag) && !contains(&a, tag), "{tag:x}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn changing_video_format_sends_delayed_audio_to_the_right_part() {
+        let dir = std::env::temp_dir().join(format!("tape-audio-split-{}", std::process::id()));
+        let sink = Sink::new(false, 10);
+        sink.set_audio(audio_format());
+        sink.start_recording(dir.join("game.mp4"));
+        sink.video(&format(1), 9, true, vec![1; 32]);
+        sink.video(&format(2), 10, true, vec![2; 32]);
+        assert!(sink.draining_audio() && sink.is_recording());
+        sink.audio(0, 47_104, vec![0x44; 32]);
+        assert!(!sink.draining_audio());
+        sink.audio(0, 52_224, vec![0x55; 32]);
+        let second = sink.stop_recording().unwrap();
+        let first = sink.take_finished().pop().unwrap();
+        let a = std::fs::read(first.path).unwrap();
+        let b = std::fs::read(second.path).unwrap();
+        assert!(a.windows(32).any(|w| w == [0x44; 32]) && !a.windows(32).any(|w| w == [0x55; 32]));
+        assert!(b.windows(32).any(|w| w == [0x55; 32]) && !b.windows(32).any(|w| w == [0x44; 32]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stalled_mixer_releases_the_writer_at_the_deadline() {
+        let dir = std::env::temp_dir().join(format!("tape-sink-stalled-{}", std::process::id()));
+        let sink = Sink::new(true, 10);
+        sink.set_audio(audio_format());
+        sink.start_recording(dir.join("stalled.mp4"));
+        sink.video(&format(1), 0, true, vec![0; 100]);
+        let now = Instant::now();
+        {
+            let mut s = sink.inner.lock().unwrap();
+            let writer = s.end_recording(now).unwrap();
+            s.ending.push(writer);
+            s.expire_audio(now + AUDIO_WAIT - Duration::from_nanos(1));
+            assert_eq!(s.draining.len(), 1);
+            s.expire_audio(now + AUDIO_WAIT);
+            assert!(s.draining.is_empty());
+        }
+        sink.audio(0, 0, vec![0x88; 32]);
+        assert_eq!(sink.clip(10).unwrap().packets().count(), 2, "the ring still gets the sound");
+        sink.stop_recording();
+        let done = sink.take_ended().remove(0);
+        assert!(done.error.is_none() && done.bytes > 0, "{done:?}");
+        assert!(!std::fs::read(done.path).unwrap().windows(32).any(|w| w == [0x88; 32]));
         let _ = std::fs::remove_dir_all(dir);
     }
 

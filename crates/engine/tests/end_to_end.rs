@@ -16,7 +16,8 @@ use tape_core::mp4::codec::nal_units;
 const GOP: usize = 60;
 
 fn have_ffmpeg() -> bool {
-    ["ffmpeg", "ffprobe"].iter().all(|tool| Command::new(tool).arg("-version").output().is_ok())
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    *INSTALLED.get_or_init(|| ["ffmpeg", "ffprobe"].iter().all(|tool| Command::new(tool).arg("-version").output().is_ok()))
 }
 
 fn ffmpeg(args: &[&str]) {
@@ -186,6 +187,21 @@ fn seconds(info: &Value) -> f64 {
     info["format"]["duration"].as_str().unwrap().parse().unwrap()
 }
 
+fn check_audio_end(info: &Value, tracks: usize) {
+    let end = |stream: &Value| {
+        let seconds = |field: &str| stream[field].as_str().unwrap().parse::<f64>().unwrap();
+        seconds("start_time") + seconds("duration")
+    };
+    let streams = info["streams"].as_array().unwrap();
+    assert_eq!(streams.len(), 1 + tracks);
+    let video = end(&streams[0]);
+    for track in &streams[1..] {
+        // The last AAC frame can straddle the end, and edit times round to milliseconds.
+        let audio = end(track);
+        assert!((-0.002..=0.024).contains(&(audio - video)), "video ends at {video}, audio at {audio}");
+    }
+}
+
 fn decode_clean(path: &Path) {
     let out = Command::new("ffmpeg").args(["-v", "error", "-xerror", "-i"]).arg(path).args(["-map", "0", "-f", "null", "-"]).output().unwrap();
     assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -232,20 +248,24 @@ fn a_short_clip_keeps_only_its_length_and_the_next_clip_follows_it() {
     let event = e.wait(10, "short clip", |ev| ev["evt"] == "saved" || ev["evt"] == "error");
     assert_eq!(event["evt"], "saved", "{event}");
     assert_eq!(event["request"], 7, "the host matches its own saves by this");
-    let short = seconds(&probe(&saved(&event)));
-    // Clips start on a keyframe, one a second here, so up to a second more than asked.
-    assert!((3.0..=4.2).contains(&short), "short clip is {short} s");
-    decode_clean(&saved(&event));
+    let first = saved(&event);
+    // Capture continues while ffprobe and ffmpeg run. Check the files after the timed saves.
     // More than the replay length is the replay length.
     e.wait_status(10, "2 s more", |s| s["clipSeconds"].as_f64().unwrap() >= 2.0);
     e.send(json!({"cmd": "saveClip", "seconds": 600}));
     let event = e.wait(10, "full clip", |ev| ev["evt"] == "saved" || ev["evt"] == "error");
     assert_eq!(event["evt"], "saved", "{event}");
-    let next = seconds(&probe(&saved(&event)));
-    assert!(next < 4.0, "the full clip must start where the short one ended, not repeat it: {next} s");
+    let second = saved(&event);
     e.send(json!({"cmd": "saveClip", "request": 8}));
     let event = e.wait(10, "refused clip", |ev| ev["evt"] == "saved" || ev["evt"] == "error");
     assert_eq!((&event["evt"], &event["request"], &event["clip"]), (&json!("error"), &json!(8), &json!(true)), "{event}");
+
+    let short = seconds(&probe(&first));
+    // Clips start on a keyframe, one a second here, so up to a second more than asked.
+    assert!((3.0..=4.2).contains(&short), "short clip is {short} s");
+    decode_clean(&first);
+    let next = seconds(&probe(&second));
+    assert!(next < 4.0, "the full clip must start where the short one ended, not repeat it: {next} s");
 }
 
 #[test]
@@ -282,7 +302,7 @@ fn recording_works_with_replay_off_and_is_a_normal_mp4() {
         return;
     }
     let mut e = Engine::start("record", &[]);
-    e.configure(json!({"replay": false}));
+    e.configure(json!({"replay": false, "microphone": "default", "separateTracks": true, "micDelayMs": 300}));
     let s = e.wait_status(5, "idle", |_| true);
     assert_eq!(s["video"]["running"], false, "nothing should run with replay off");
     e.send(json!({"cmd": "startRecording"}));
@@ -293,8 +313,57 @@ fn recording_works_with_replay_off_and_is_a_normal_mp4() {
     assert_eq!(event["kind"], "recording");
     let info = probe(&saved(&event));
     assert!(seconds(&info) >= 3.0);
+    check_audio_end(&info, 2);
     decode_clean(&saved(&event));
     e.wait_status(5, "pipeline stopped", |s| s["video"]["running"] == false && s["recording"] == false);
+}
+
+#[test]
+fn restarting_immediately_keeps_the_sound_and_applies_deferred_settings() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let mut e = Engine::start("restart-recording", &[]);
+    e.configure(json!({"replay": false, "microphone": "default", "micDelayMs": 300}));
+    e.send(json!({"cmd": "startRecording"}));
+    e.wait_status(10, "first recording", |s| s["recordingSeconds"].as_f64().unwrap() >= 1.0);
+    e.send(json!({"cmd": "stopRecording"}));
+    e.send(json!({"cmd": "startRecording"}));
+    let first = e.wait(10, "first file", |ev| ev["evt"] == "saved");
+    let s = e.wait_status(10, "second recording", |s| s["recordingSeconds"].as_f64().unwrap() >= 1.0);
+    assert_eq!(s["recording"], true);
+    assert_ne!(s["recordingPath"], first["path"]);
+    // A second restart, this time with a change that needs a new mixer and encoder.
+    e.configure(json!({"replay": false, "fps": 30, "systemAudio": "", "microphone": ""}));
+    e.send(json!({"cmd": "stopRecording"}));
+    e.send(json!({"cmd": "startRecording"}));
+    let second = e.wait(10, "second file", |ev| ev["evt"] == "saved");
+    assert_eq!(second["path"], s["recordingPath"]);
+    e.wait_status(10, "third recording", |s| s["recordingSeconds"].as_f64().unwrap() >= 1.0);
+    e.send(json!({"cmd": "stopRecording"}));
+    let third = e.wait(10, "third file", |ev| ev["evt"] == "saved");
+    check_audio_end(&probe(&saved(&first)), 1);
+    check_audio_end(&probe(&saved(&second)), 1);
+    let info = probe(&saved(&third));
+    assert_eq!(info["streams"].as_array().unwrap().len(), 1);
+    assert_eq!(info["streams"][0]["r_frame_rate"], "30/1");
+}
+
+#[test]
+fn a_missing_mixer_and_a_hung_video_driver_cant_hold_the_recording_open() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let mut e = Engine::start("stop-hung", &[("TAPE_FAKE_HANG_AFTER", "30"), ("TAPE_FAKE_NO_AAC", "1")]);
+    e.configure(json!({"replay": false}));
+    e.send(json!({"cmd": "startRecording"}));
+    e.wait_status(10, "last frame", |s| s["monitors"][0]["frames"] == 30);
+    e.wait_status(5, "driver stuck", |s| s["monitors"][0]["frames"] == 30);
+    e.send(json!({"cmd": "stopRecording"}));
+    let event = e.wait(5, "finished without the drivers", |ev| ev["evt"] == "saved");
+    e.send(json!({"cmd": "shutdown"}));
+    assert!(wait_exit(&mut e.child, 5));
+    assert_eq!(top_level(&saved(&event)).last().unwrap(), "moov");
 }
 
 #[test]
@@ -349,6 +418,7 @@ fn losing_the_host_finishes_the_recording() {
     let files = e.mp4s();
     assert_eq!(files.len(), 1);
     assert_eq!(top_level(&files[0]).last().unwrap(), "moov", "finished, not left fragmented");
+    check_audio_end(&probe(&files[0]), 1);
     decode_clean(&files[0]);
 }
 

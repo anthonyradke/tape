@@ -2,6 +2,7 @@
 //! is written to disk until a clip is saved.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::packet::{Packet, Tracks};
 
@@ -12,9 +13,49 @@ const KEYFRAME_MARGIN_US: i64 = 3_000_000;
 /// leave a file a few frames long.
 const MIN_FOLLOW_UP_US: i64 = 1_000_000;
 
+struct Keyframe {
+    us: i64,
+    /// Packet number since clear, independent of deque wraparound and eviction.
+    packet: usize,
+    /// Audio can arrive before the corresponding video. Only skip earlier packets
+    /// if their timestamps are all strictly before the start of the clip.
+    newest_before_us: i64,
+}
+
+// A save shares blocks with the live buffer instead of cloning tens of thousands of
+// packet references on the capture lock. Only the two end blocks can be partly full.
+const BLOCK: usize = 256;
+type Block = Arc<VecDeque<(i64, Packet)>>;
+
+/// Read-only packet blocks for a clip, independent of the live ring.
+pub struct Snapshot {
+    blocks: Vec<Block>,
+    skip: usize,
+    start: i64,
+    end: i64,
+    sound_end: i64,
+}
+
+impl Snapshot {
+    /// Filter after releasing the capture lock. Packets on different tracks can
+    /// arrive out of order, particularly the final sound of a saved clip.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Packet> {
+        self.blocks.iter().enumerate()
+            .flat_map(move |(i, block)| block.iter().skip(if i == 0 { self.skip } else { 0 }))
+            .filter_map(move |(us, packet)| {
+                let in_time = if packet.track == 0 { *us <= self.end } else { *us < self.sound_end };
+                (*us >= self.start && in_time).then_some(packet)
+            })
+    }
+}
+
 #[derive(Default)]
 pub struct Ring {
-    packets: VecDeque<(i64, Packet)>,
+    blocks: VecDeque<Block>,
+    count: usize,
+    first_packet: usize,
+    /// Only video is guaranteed to arrive in presentation order.
+    keyframes: VecDeque<Keyframe>,
     bytes: usize,
     retain_us: i64,
     /// Past this the oldest footage goes even inside the replay length, so a long buffer at a
@@ -48,7 +89,10 @@ impl Ring {
     }
 
     pub fn clear(&mut self) {
-        self.packets.clear();
+        self.blocks.clear();
+        self.count = 0;
+        self.first_packet = 0;
+        self.keyframes.clear();
         self.bytes = 0;
         self.newest_us = 0;
         self.newest_video_us = 0;
@@ -58,8 +102,14 @@ impl Ring {
 
     pub fn push(&mut self, packet: Packet, tracks: &Tracks) {
         let us = packet.micros(tracks.timescale(packet.track));
-        self.newest_us = self.newest_us.max(us);
         if packet.track == 0 {
+            if packet.key {
+                self.keyframes.push_back(Keyframe {
+                    us,
+                    packet: self.first_packet + self.count,
+                    newest_before_us: self.newest_us,
+                });
+            }
             self.newest_video_us = us;
             self.frame_us = 1_000_000 / tracks.video.fps.max(1) as i64;
         } else {
@@ -69,8 +119,13 @@ impl Ring {
             }
             self.newest_audio_us[i] = self.newest_audio_us[i].max(us);
         }
+        self.newest_us = self.newest_us.max(us);
         self.bytes += packet.data.len();
-        self.packets.push_back((us, packet));
+        if self.blocks.back().is_none_or(|b| b.len() == BLOCK) {
+            self.blocks.push_back(Arc::new(VecDeque::with_capacity(BLOCK)));
+        }
+        Arc::make_mut(self.blocks.back_mut().unwrap()).push_back((us, packet));
+        self.count += 1;
         self.evict();
     }
 
@@ -81,20 +136,32 @@ impl Ring {
         self.evict();
     }
 
+    fn pop_front(&mut self) {
+        let block = Arc::make_mut(self.blocks.front_mut().unwrap());
+        let (_, p) = block.pop_front().unwrap();
+        if block.is_empty() {
+            self.blocks.pop_front();
+        }
+        self.count -= 1;
+        if p.track == 0 && p.key {
+            self.keyframes.pop_front();
+        }
+        self.first_packet += 1;
+        self.bytes -= p.data.len();
+    }
+
     fn evict(&mut self) {
         let cutoff = self.newest_us - self.retain_us;
-        while self.packets.front().is_some_and(|(us, _)| *us < cutoff) {
-            let (_, p) = self.packets.pop_front().unwrap();
-            self.bytes -= p.data.len();
+        while self.blocks.front().and_then(|b| b.front()).is_some_and(|(us, _)| *us < cutoff) {
+            self.pop_front();
         }
         let Some(max) = self.max_bytes else { return };
         while self.bytes > max {
-            // A whole GOP at a time, so what is left still starts on a keyframe. The newest GOP
-            // always stays.
-            let is_key = |(_, p): &(i64, Packet)| p.track == 0 && p.key;
-            let Some(next) = self.packets.iter().skip(1).position(is_key) else { break };
-            for (_, p) in self.packets.drain(..next + 1) {
-                self.bytes -= p.data.len();
+            // Skip to the next keyframe, keeping the newest GOP even if it exceeds
+            // the limit. Only the first two keys can be candidates.
+            let Some(next) = self.keyframes.iter().find(|k| k.packet > self.first_packet) else { break };
+            for _ in 0..next.packet - self.first_packet {
+                self.pop_front();
             }
         }
     }
@@ -103,20 +170,19 @@ impl Ring {
         self.bytes
     }
 
-    fn first_key_us(&self) -> Option<i64> {
-        self.packets.iter().find(|(_, p)| p.track == 0 && p.key).map(|(us, _)| *us)
-    }
-
     /// Seconds a clip saved right now would hold.
     pub fn seconds(&self, window: u32) -> f64 {
-        let Some(first) = self.first_key_us() else { return 0.0 };
-        ((self.newest_us - first) as f64 / 1e6).min(window as f64)
+        let Some(first) = self.keyframes.front() else { return 0.0 };
+        ((self.newest_us - first.us) as f64 / 1e6).min(window as f64)
     }
 
     /// Seconds a clip saved right now would hold, leaving out what the last clip already has.
     pub fn clip_seconds(&self, window: u32) -> f64 {
+        if self.cut_us.is_none() {
+            return self.seconds(window);
+        }
         let Some(start) = self.clip_start(window, self.newest_us) else { return 0.0 };
-        ((self.newest_us - start) as f64 / 1e6).min(window as f64)
+        ((self.newest_us - start.us) as f64 / 1e6).min(window as f64)
     }
 
     /// The newest video frame, the last one in a clip saved now.
@@ -132,22 +198,30 @@ impl Ring {
     }
 
     /// The keyframe at or before the window, or the first one after the last clip if that's later.
-    fn clip_start(&self, seconds: u32, end_us: i64) -> Option<i64> {
+    fn clip_start(&self, seconds: u32, end_us: i64) -> Option<&Keyframe> {
+        let first = self.cut_us.map_or(0, |cut| self.keyframes.partition_point(|k| k.us <= cut));
+        let first_key = self.keyframes.get(first)?;
         let target = end_us - seconds as i64 * 1_000_000;
-        let mut start = None;
-        for (us, p) in &self.packets {
-            if *us > end_us {
-                break;
-            }
-            if p.track == 0 && p.key && self.cut_us.is_none_or(|cut| *us > cut) {
-                if *us <= target || start.is_none() {
-                    start = Some(*us);
-                } else {
-                    break;
-                }
-            }
+        let key = if first_key.us >= target {
+            first_key
+        } else {
+            let after = self.keyframes.partition_point(|k| k.us <= target);
+            &self.keyframes[after - 1]
+        };
+        if key.us > end_us || (self.cut_us.is_some() && end_us - key.us < MIN_FOLLOW_UP_US) {
+            return None;
         }
-        start.filter(|us| self.cut_us.is_none() || end_us - us >= MIN_FOLLOW_UP_US)
+        Some(key)
+    }
+
+    fn snapshot_offset(&self, start: &Keyframe) -> usize {
+        if start.newest_before_us < start.us {
+            return start.packet - self.first_packet;
+        }
+        // A packet at or after the start arrived early. Seek back to the last
+        // keyframe with a safe prefix, or keep the whole prefix if none qualify.
+        let safe = self.keyframes.partition_point(|k| k.newest_before_us < start.us);
+        safe.checked_sub(1).map_or(0, |i| self.keyframes[i].packet - self.first_packet)
     }
 
     /// The newest `seconds` of everything that isn't already in a clip, starting on a keyframe.
@@ -159,13 +233,35 @@ impl Ring {
     /// frame ends, which is where the next clip's first frame (the keyframe asked for on saving)
     /// and sound begin, so back-to-back clips join without a gap.
     pub fn snapshot_until(&self, seconds: u32, end_us: i64) -> Vec<Packet> {
-        let Some(start) = self.clip_start(seconds, end_us) else { return Vec::new() };
-        let sound_end = end_us + self.frame_us;
-        self.packets
-            .iter()
-            .filter(|(us, p)| *us >= start && if p.track == 0 { *us <= end_us } else { *us < sound_end })
-            .map(|(_, p)| p.clone())
-            .collect()
+        let Some(snapshot) = self.freeze_until(seconds, end_us) else { return Vec::new() };
+        let mut packets = Vec::new();
+        // Avoid reserving the full history when early audio moved the start
+        // back or the caller chose an end well before the latest packet.
+        let first = &snapshot.blocks[0][snapshot.skip];
+        if first.0 == snapshot.start && end_us >= self.newest_us - KEYFRAME_MARGIN_US {
+            packets.reserve_exact(snapshot.blocks.iter().map(|b| b.len()).sum::<usize>() - snapshot.skip);
+        }
+        packets.extend(snapshot.iter().cloned());
+        packets
+    }
+
+    /// Keep a stable view of this interval while capture continues, even through eviction or a clear.
+    pub fn freeze_until(&self, seconds: u32, end_us: i64) -> Option<Snapshot> {
+        let start = self.clip_start(seconds, end_us)?;
+        let offset = self.snapshot_offset(start);
+        let first = self.blocks.front()?.len();
+        let (block, skip) = if offset < first {
+            (0, offset)
+        } else {
+            (1 + (offset - first) / BLOCK, (offset - first) % BLOCK)
+        };
+        Some(Snapshot {
+            blocks: self.blocks.range(block..).cloned().collect(),
+            skip,
+            start: start.us,
+            end: end_us,
+            sound_end: end_us + self.frame_us,
+        })
     }
 
     /// Everything so far counts as clipped. Returns the old cut, for `restore_cut`.
@@ -217,6 +313,34 @@ mod tests {
             let pts = frame * AUDIO_RATE as i64 / 10;
             ring.push(Packet { track: 1, pts, key: true, data: Arc::new(vec![0; 10]) }, &t);
         }
+    }
+
+    #[test]
+    fn saved_blocks_survive_writes_eviction_and_a_new_session() {
+        let t = tracks();
+        let mut ring = Ring::new(40);
+        fill(&mut ring, 60);
+        let end = ring.newest_video_us();
+        let expected = scanned_clip(&ring, 40, end).1;
+        let short = scanned_clip(&ring, 10, end).1;
+        let full = ring.freeze_until(40, end).unwrap();
+        let tail = ring.freeze_until(10, end).unwrap();
+        assert!(full.blocks.len() > 2);
+        assert!(tail.blocks.len() < full.blocks.len());
+        // Even overlapping saves only share the block, not each payload.
+        assert_eq!(Arc::strong_count(&tail.iter().next().unwrap().data), 1);
+        for pts in 600..900 {
+            ring.push(Packet { track: 0, pts, key: pts % 20 == 0, data: Arc::new(vec![1; 100]) }, &t);
+        }
+        ring.set_max_bytes(Some(1));
+        ring.clear();
+        fill(&mut ring, 5);
+        let contents = |s: &Snapshot| s.iter().map(|p| (p.track, p.pts)).collect::<Vec<_>>();
+        assert_eq!(contents(&full), expected);
+        assert_eq!(contents(&tail), short);
+        assert_eq!(tail.iter().next_back().unwrap().pts, short.last().unwrap().1);
+        // The new session still obeys the byte cap, keeping only the newest GOP.
+        assert_eq!(ring.snapshot(40).len(), 20);
     }
 
     #[test]
@@ -444,6 +568,103 @@ mod tests {
     }
 
     #[test]
+    fn early_audio_does_not_hide_the_next_keyframe_or_lose_sound_at_the_boundary() {
+        let t = tracks();
+        let mut ring = Ring::new(10);
+        let rate = i64::from(AUDIO_RATE);
+        for (track, pts) in [
+            (0, 0), (1, 4 * rate), (0, 20), (1, 5 * rate + rate / 10),
+            (0, 40), (0, 50), (0, 60), (1, 5 * rate + rate / 10 - 1),
+        ] {
+            ring.push(Packet { track, pts, key: true, data: Arc::default() }, &t);
+        }
+        ring.cut_to(3_900_000);
+        // The first audio packet arrived two keyframes early. The next is exactly
+        // at the exclusive sound end, before the clip's first video in the deque.
+        let clip = ring.snapshot_until(10, 5_000_000);
+        let got: Vec<_> = clip.iter().map(|p| (p.track, p.pts)).collect();
+        assert_eq!(got, [(1, 4 * rate), (0, 40), (0, 50), (1, 5 * rate + rate / 10 - 1)]);
+        assert!(ring.snapshot_until(10, 4_999_999).is_empty());
+    }
+
+    // A full scan independent of the keyframe index. Arrival order is significant,
+    // including audio from before the keyframe that belongs in the clip.
+    fn scanned_clip(ring: &Ring, seconds: u32, end: i64) -> (f64, Vec<(u8, i64)>) {
+        let target = end - i64::from(seconds) * 1_000_000;
+        let mut start = None;
+        for &(us, ref packet) in ring.blocks.iter().flat_map(|b| b.iter()) {
+            if packet.track != 0 || !packet.key || us > end || ring.cut_us.is_some_and(|cut| us <= cut) {
+                continue;
+            }
+            if start.is_none() || us <= target {
+                start = Some(us);
+            }
+        }
+        let Some(start) = start else { return (0.0, vec![]) };
+        if ring.cut_us.is_some() && end - start < MIN_FOLLOW_UP_US {
+            return (0.0, vec![]);
+        }
+        let mut packets = Vec::new();
+        for (us, p) in ring.blocks.iter().flat_map(|b| b.iter()) {
+            let limit = if p.track == 0 { end } else { end + ring.frame_us - 1 };
+            if (start..=limit).contains(us) {
+                packets.push((p.track, p.pts));
+            }
+        }
+        (((end - start) as f64 / 1e6).min(seconds as f64), packets)
+    }
+
+    #[test]
+    fn indexed_clips_match_a_full_scan_as_the_ring_wraps() {
+        let mut t = tracks();
+        t.audio.push(t.audio[0].clone());
+        let mut ring = Ring::new(8);
+        let mut previous = None;
+        for tick in 0..1500 {
+            match tick % 250 {
+                37 => previous = ring.cut(),
+                64 => ring.restore_cut(previous, ring.cut_us().unwrap()),
+                84 => {
+                    ring.cut();
+                }
+                130 => ring.set_length(2),
+                165 => ring.set_length(8),
+                190 => ring.set_max_bytes(Some(250)),
+                205 => ring.set_max_bytes(Some(1)),
+                240 => ring.set_max_bytes(None),
+                _ => {}
+            }
+            if tick == 750 {
+                ring.clear();
+            }
+            let key = tick % 17 == 0;
+            if key || tick % 5 == 0 {
+                ring.push(Packet { track: 0, pts: tick, key, data: Arc::new(vec![0; 32]) }, &t);
+            } else {
+                ring.hold_video(tick * 100_000);
+            }
+            // Two tracks at different offsets, with bursts of very early and late packets.
+            for (track, offset) in [(1, tick % 23 - 12), (2, 4 - tick % 7)] {
+                let pts = (tick + offset) * i64::from(AUDIO_RATE) / 10;
+                ring.push(Packet { track, pts, key: true, data: Arc::new(vec![0; 8]) }, &t);
+            }
+            if tick % 7 == 0 {
+                for seconds in [0, 1, 3, 8] {
+                    for end in [ring.newest_us, ring.newest_video_us, ring.newest_video_us - 1_900_000] {
+                        let (duration, expected) = scanned_clip(&ring, seconds, end);
+                        let clip = ring.snapshot_until(seconds, end);
+                        let got: Vec<_> = clip.iter().map(|p| (p.track, p.pts)).collect();
+                        assert_eq!(got, expected, "tick {tick}, end {end}, window {seconds}");
+                        if end == ring.newest_us {
+                            assert_eq!(ring.clip_seconds(seconds), duration);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_byte_limit_evicts_whole_gops_from_the_front() {
         let mut ring = Ring::new(60);
         ring.set_max_bytes(Some(5_000));
@@ -451,7 +672,7 @@ mod tests {
         assert!(ring.bytes() <= 5_000, "{}", ring.bytes());
         // GOPs are 2 s of 1100 bytes a second: 4 s fit, starting on a keyframe.
         assert_eq!(ring.bytes(), 4_400);
-        let (_, first) = ring.packets.front().unwrap();
+        let (_, first) = ring.blocks.front().unwrap().front().unwrap();
         assert!(first.track == 0 && first.key, "the buffer must start on a keyframe");
         assert_eq!(ring.snapshot(60)[0].pts, 260);
         assert!((ring.seconds(60) - 3.9).abs() < 1e-9);
@@ -464,6 +685,39 @@ mod tests {
         ring.set_max_bytes(Some(10));
         assert_eq!(ring.snapshot(60)[0].pts, 280);
         assert_eq!(ring.bytes(), 2_200);
+    }
+
+    #[test]
+    fn mixed_eviction_matches_a_linear_search_for_the_next_gop() {
+        let t = tracks();
+        for limit in [0, 600, 1_400, 2_000, 4_000] {
+            let mut ring = Ring::new(2);
+            ring.set_max_bytes(Some(limit));
+            let mut expected = VecDeque::new();
+            let mut bytes = 0;
+            for i in 0..1200 {
+                let track = (i % 2) as u8;
+                let pts = if track == 0 { i / 2 } else { (i / 2 - 2) * i64::from(AUDIO_RATE) / 10 };
+                let key = track != 0 || i % 34 == 0;
+                let size = (i % 37 + 1) as usize;
+                let p = Packet { track, pts, key, data: Arc::new(vec![0; size]) };
+                let us = p.micros(t.timescale(track));
+                ring.push(p, &t);
+                expected.push_back((us, track == 0 && key, size));
+                bytes += size;
+                let cutoff = ring.newest_us - ring.retain_us;
+                while expected.front().is_some_and(|(us, _, _)| *us < cutoff) {
+                    bytes -= expected.pop_front().unwrap().2;
+                }
+                while bytes > limit {
+                    let Some(n) = expected.iter().skip(1).position(|(_, key, _)| *key) else { break };
+                    for (_, _, size) in expected.drain(..=n) {
+                        bytes -= size;
+                    }
+                }
+                assert_eq!((ring.bytes(), ring.count), (bytes, expected.len()), "packet {i}, cap {limit}");
+            }
+        }
     }
 
     #[test]

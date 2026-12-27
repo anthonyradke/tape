@@ -6,7 +6,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use crate::mp4::Mp4Writer;
@@ -61,23 +61,49 @@ pub struct Finished {
 }
 
 pub struct Recorder {
-    tx: Option<SyncSender<Packet>>,
-    thread: Option<JoinHandle<Finished>>,
-    path: PathBuf,
-    bytes: Arc<AtomicU64>,
-    failed: Arc<Mutex<Option<String>>>,
-    overflowed: AtomicBool,
-    backlog: Arc<Backlog>,
+    input: Input,
+    writer: Writer,
     /// Engine times of markers, handed to the writer when it finishes.
     markers: Arc<Mutex<Vec<i64>>>,
 }
 
-/// Creates the file and writes its header.
-fn open(path: &Path, tracks: &Tracks) -> Result<Mp4Writer<BufWriter<File>>, String> {
+/// Dropping the input tells the writer to drain its queue and finish the file.
+pub(crate) struct Input {
+    tx: SyncSender<Packet>,
+    failed: Arc<Mutex<Option<String>>>,
+    overflowed: AtomicBool,
+    backlog: Arc<Backlog>,
+}
+
+pub(crate) struct Writer {
+    thread: JoinHandle<Finished>,
+    requested: PathBuf,
+    alternate: Arc<OnceLock<PathBuf>>,
+    bytes: Arc<AtomicU64>,
+}
+
+/// Reserve the name on the writer thread. Even a check for an existing file can wait
+/// on a sleeping drive, and a separate check and create could truncate another recording.
+fn open(path: &Path, alternate: &OnceLock<PathBuf>, tracks: &Tracks) -> Result<Mp4Writer<BufWriter<File>>, String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
     }
-    let file = File::create(path).map_err(|e| format!("can't create {}: {e}", path.display()))?;
+    let mut candidate = path.to_path_buf();
+    let mut number = 1;
+    let file = loop {
+        match File::create_new(&candidate) {
+            Ok(file) => break file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                number += 1;
+                candidate = crate::naming::numbered(path, number);
+            }
+            Err(e) => return Err(format!("can't create {}: {e}", candidate.display())),
+        }
+    };
+    if number > 1 {
+        let _ = alternate.set(candidate);
+    }
+    let path = alternate.get().map_or(path, PathBuf::as_path);
     Mp4Writer::new(BufWriter::with_capacity(FILE_BUFFER, file), tracks).map_err(|e| format!("can't write {}: {e}", path.display()))
 }
 
@@ -96,11 +122,15 @@ impl Recorder {
         let tracks = tracks.clone();
         let backlog = Arc::new(Backlog::new(QUEUE / 2, QUEUE / 4, slow_disk));
         let markers = Arc::new(Mutex::new(Vec::new()));
+        let alternate = Arc::new(OnceLock::new());
+        let chosen = alternate.clone();
         let (b, f, p, waiting, m) = (bytes.clone(), failed.clone(), path.to_path_buf(), backlog.clone(), markers.clone());
         let thread = std::thread::Builder::new()
             .name("recording".into())
             .spawn(move || {
-                let mut writer = match open(&p, &tracks) {
+                let opened = open(&p, &chosen, &tracks);
+                let p = chosen.get().cloned().unwrap_or(p);
+                let mut writer = match opened {
                     Ok(writer) => writer,
                     Err(message) => {
                         *f.lock().unwrap() = Some(message.clone());
@@ -151,7 +181,9 @@ impl Recorder {
                     out.flush()?;
                     out.get_ref().sync_data()
                 }) {
-                    Ok((_, size)) => Finished { path: p, bytes: size, error: sync_error },
+                    // The queue can overflow on the last audio packets, after the engine has
+                    // stopped polling this recorder for failures.
+                    Ok((_, size)) => Finished { path: p, bytes: size, error: sync_error.or_else(|| f.lock().unwrap().take()) },
                     Err(e) => {
                         let error = Some(format!("couldn't finish {}: {e}", p.display()));
                         Finished { path: p, bytes: written, error }
@@ -160,47 +192,24 @@ impl Recorder {
             })
             .map_err(|e| e.to_string())?;
         Ok(Recorder {
-            tx: Some(tx),
-            thread: Some(thread),
-            path: path.to_path_buf(),
-            bytes,
-            failed,
-            overflowed: AtomicBool::new(false),
-            backlog,
+            input: Input { tx, failed, overflowed: AtomicBool::new(false), backlog },
+            writer: Writer { thread, requested: path.to_path_buf(), alternate, bytes },
             markers,
         })
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        self.writer.path()
     }
 
     pub fn bytes(&self) -> u64 {
-        self.bytes.load(Ordering::Relaxed)
+        self.writer.bytes.load(Ordering::Relaxed)
     }
 
     /// Never blocks. If the disk has fallen 30 s behind, the recording is reported as failed
     /// rather than holding up the replay buffer.
     pub fn push(&self, packet: Packet) {
-        // Once a packet is dropped, later ones would leave a hole: frames referring to pictures
-        // that aren't in the file, and a gap in the sound. The file ends where the queue does.
-        if self.overflowed.load(Ordering::Relaxed) {
-            return;
-        }
-        if let Some(tx) = &self.tx {
-            // Counted before sending, so the writer can never take it off first.
-            self.backlog.queued();
-            let sent = tx.try_send(packet);
-            if sent.is_err() {
-                self.backlog.done();
-            }
-            if let Err(TrySendError::Full(_)) = sent {
-                if !self.overflowed.swap(true, Ordering::Relaxed) {
-                    self.backlog.overflowed();
-                    *self.failed.lock().unwrap() = Some("recording stopped, the disk is too slow to keep up".into());
-                }
-            }
-        }
+        self.input.push(packet);
     }
 
     /// A marker at this engine time in microseconds, which becomes a chapter.
@@ -209,14 +218,55 @@ impl Recorder {
     }
 
     pub fn failure(&self) -> Option<String> {
-        self.failed.lock().unwrap().clone()
+        self.input.failed.lock().unwrap().clone()
     }
 
-    pub fn finish(mut self) -> Finished {
-        self.tx = None;
-        self.thread.take().unwrap().join().unwrap_or_else(|_| Finished {
-            path: self.path.clone(),
-            bytes: self.bytes(),
+    /// The sink may still have a little audio to send after the last video frame.
+    pub(crate) fn into_parts(self) -> (Input, Writer) {
+        (self.input, self.writer)
+    }
+
+    pub fn finish(self) -> Finished {
+        drop(self.input);
+        self.writer.join()
+    }
+}
+
+impl Input {
+    pub fn push(&self, packet: Packet) {
+        // Once a packet is dropped, later ones would leave a hole: frames referring to pictures
+        // that aren't in the file, and a gap in the sound. The file ends where the queue does.
+        if self.overflowed.load(Ordering::Relaxed) {
+            return;
+        }
+        // Counted before sending, so the writer can never take it off first.
+        self.backlog.queued();
+        let sent = self.tx.try_send(packet);
+        if sent.is_err() {
+            self.backlog.done();
+        }
+        if let Err(TrySendError::Full(_)) = sent {
+            if !self.overflowed.swap(true, Ordering::Relaxed) {
+                self.backlog.overflowed();
+                *self.failed.lock().unwrap() = Some("recording stopped, the disk is too slow to keep up".into());
+            }
+        }
+    }
+}
+
+impl Writer {
+    pub fn path(&self) -> &Path {
+        self.alternate.get().unwrap_or(&self.requested)
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.thread.is_finished()
+    }
+
+    pub fn join(self) -> Finished {
+        self.thread.join().unwrap_or_else(|_| Finished {
+            path: self.alternate.get().cloned().unwrap_or(self.requested),
+            bytes: self.bytes.load(Ordering::Relaxed),
             error: Some("recording thread panicked".into()),
         })
     }
@@ -267,6 +317,28 @@ mod tests {
         assert_eq!(count(), 2);
         backlog.overflowed();
         assert_eq!(count(), 3);
+    }
+
+    #[test]
+    fn simultaneous_writers_cannot_truncate_an_existing_recording_or_each_other() {
+        let path = scratch("collision.mp4");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"original").unwrap();
+        let a = Recorder::start(&path, &tracks()).unwrap();
+        let b = Recorder::start(&path, &tracks()).unwrap();
+        for recorder in [&a, &b] {
+            recorder.push(Packet { track: 0, pts: 0, key: true, data: Arc::new(vec![1; 64]) });
+        }
+        let mut files = [a.finish(), b.finish()];
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        for (i, file) in files.iter().enumerate() {
+            assert_eq!(file.path, crate::naming::numbered(&path, i as u32 + 2));
+            assert!(file.error.is_none() && file.bytes > 0);
+            assert_eq!(std::fs::metadata(&file.path).unwrap().len(), file.bytes);
+            std::fs::remove_file(&file.path).unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -327,7 +399,7 @@ mod tests {
             recorder.push(frame(n));
         }
         // As `push` leaves it when the queue was full.
-        recorder.overflowed.store(true, Ordering::Relaxed);
+        recorder.input.overflowed.store(true, Ordering::Relaxed);
         for n in 10..90 {
             recorder.push(frame(n));
         }

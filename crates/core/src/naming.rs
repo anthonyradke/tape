@@ -116,13 +116,14 @@ pub fn unique(path: &Path) -> PathBuf {
     if !path.exists() {
         return path.to_path_buf();
     }
+    (2..).map(|n| numbered(path, n)).find(|p| !p.exists()).unwrap()
+}
+
+pub(crate) fn numbered(path: &Path, n: u32) -> PathBuf {
     // The number goes before the whole ending, so a clip stays a ".DVR.mp4".
-    let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
     let (stem, ending) = split_name(&name);
-    (2..)
-        .map(|n| path.with_file_name(format!("{stem} ({n}){ending}")))
-        .find(|p| !p.exists())
-        .unwrap()
+    path.with_file_name(format!("{stem} ({n}){ending}"))
 }
 
 /// A clip's name without its ending, and the ending: ".DVR.mp4" for instant replay clips (in

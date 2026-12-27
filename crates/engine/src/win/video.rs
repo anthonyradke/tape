@@ -15,15 +15,49 @@ use super::capture::{Capture, CaptureError, Duplication, GraphicsCapture};
 use super::convert::Converter;
 use super::encoder::{Encoder, KEYFRAME_SECONDS};
 use super::gfx::{self, Gfx, OutputInfo};
-use crate::backend::VideoContext;
+use crate::backend::{VideoContext, VideoStats};
 use crate::log;
 
 /// Between attempts to reopen capture, which fails for as long as a UAC prompt is up.
 const REOPEN_US: i64 = 500_000;
-/// Attempts before Auto gives up on Desktop Duplication.
+/// Consecutive failures before Auto tries the other API.
 const AUTO_ATTEMPTS: u32 = 3;
 /// Past this much lag the loop stops trying to catch up and counts the frames as dropped.
 const MAX_LAG_FRAMES: i64 = 2;
+
+struct CaptureRetry {
+    automatic: bool,
+    graphics: bool,
+    attempts: u32,
+}
+
+impl CaptureRetry {
+    fn new(method: CaptureMethod) -> Self {
+        Self { automatic: method == CaptureMethod::Auto, graphics: method == CaptureMethod::Graphics, attempts: 0 }
+    }
+
+    fn failed(&mut self, stats: &VideoStats, error: CaptureError) {
+        log!("capture: {}", error.message());
+        let refused = matches!(error, CaptureError::Refused(_));
+        // The lock screen and disconnected monitors say nothing about the capture method.
+        stats.transient.store(!refused, Ordering::Relaxed);
+        *stats.problem.lock().unwrap() = Some(error.message().to_string());
+        self.attempts = if self.automatic && refused { self.attempts + 1 } else { 0 };
+        if self.attempts >= AUTO_ATTEMPTS {
+            self.graphics = !self.graphics;
+            self.attempts = 0;
+            log!("capture: switching to {}", if self.graphics { "Windows Graphics Capture" } else { "Desktop Duplication" });
+        }
+    }
+
+    // Reopening can succeed even if every subsequent acquisition fails. Only a fresh
+    // converted image establishes that capture actually recovered.
+    fn recovered(&mut self, stats: &VideoStats) {
+        self.attempts = 0;
+        stats.transient.store(false, Ordering::Relaxed);
+        *stats.problem.lock().unwrap() = None;
+    }
+}
 
 /// Asks the scheduler to treat this thread as media work, so a busy game can't starve it.
 pub fn raise_thread(task: &str) {
@@ -81,9 +115,9 @@ pub fn run(settings: &Settings, ctx: &VideoContext) -> Result<(), String> {
     ctx.stats.height.store(height, Ordering::Relaxed);
     log!("video: {} at {width}x{height} {} fps {:?} {} Mbps on {}", output.id, settings.fps, settings.codec, settings.bitrate_mbps, output.gpu);
 
-    let mut use_graphics = settings.capture == CaptureMethod::Graphics;
+    let mut retry = CaptureRetry::new(settings.capture);
     let mut capture: Option<Box<dyn Capture>> = None;
-    let mut attempts = 0;
+    let mut waiting_for_image = true;
     let mut next_open = 0i64;
 
     let fps = settings.fps;
@@ -111,7 +145,7 @@ pub fn run(settings: &Settings, ctx: &VideoContext) -> Result<(), String> {
                 let opened = match gfx::current(&output.adapter, &output.id) {
                     gfx::Current::Found(fresh) => {
                         output = fresh;
-                        open_capture(&gfx, &output, settings, use_graphics)
+                        open_capture(&gfx, &output, settings, retry.graphics)
                     }
                     gfx::Current::Missing => Err(CaptureError::Transient("The monitor is off or disconnected".into())),
                     // The engine restarts the pipeline, which makes a new device on the right GPU.
@@ -122,7 +156,7 @@ pub fn run(settings: &Settings, ctx: &VideoContext) -> Result<(), String> {
                         *ctx.stats.method.lock().unwrap() = c.method().to_string();
                         log!("capture of {}: {}", output.id, c.method());
                         capture = Some(c);
-                        attempts = 0;
+                        waiting_for_image = true;
                     }
                     Err(e) => {
                         // Capture can't open on a device lost to a GPU reset, however often it's
@@ -130,29 +164,14 @@ pub fn run(settings: &Settings, ctx: &VideoContext) -> Result<(), String> {
                         if let Err(removed) = unsafe { gfx.device.GetDeviceRemovedReason() } {
                             return Err(format!("the GPU was reset: {removed}"));
                         }
-                        log!("capture: {}", e.message());
-                        let refused = matches!(e, CaptureError::Refused(_));
-                        // Only refusals in a row count: the lock screen or a monitor that's off
-                        // says nothing about the method, and must not make one refusal on the
-                        // way back look like several.
-                        attempts = if refused { attempts + 1 } else { 0 };
-                        // Set before the problem, so a status report never pairs it with the old flag.
-                        ctx.stats.transient.store(!refused, Ordering::Relaxed);
-                        *ctx.stats.problem.lock().unwrap() = Some(e.message().to_string());
-                        // Auto keeps alternating, so a refusal that has passed (a display change
-                        // mid-open) doesn't leave it stuck on the fallback for good.
-                        if settings.capture == CaptureMethod::Auto && refused && attempts >= AUTO_ATTEMPTS {
-                            use_graphics = !use_graphics;
-                            attempts = 0;
-                            log!("capture: switching to {}", if use_graphics { "Windows Graphics Capture" } else { "Desktop Duplication" });
-                        }
+                        retry.failed(&ctx.stats, e);
                     }
                 }
             }
             // DXGI can need a refresh to publish accumulated changes after
             // ReleaseFrame. Spend the last part of the wait in AcquireNextFrame.
             // Graphics Capture has a queue, so just sample it at the deadline.
-            let lead = if capture.is_some() && !use_graphics { (period as i64 / 2).min(4_000) } else { 0 };
+            let lead = if capture.is_some() && !retry.graphics { (period as i64 / 2).min(4_000) } else { 0 };
             let sleep = due - ctx.clock.now_us() - lead;
             if sleep <= 0 {
                 break;
@@ -171,7 +190,7 @@ pub fn run(settings: &Settings, ctx: &VideoContext) -> Result<(), String> {
                         return Err(format!("the GPU was reset: {removed}"));
                     }
                     // Keep the last converted image through a UAC prompt or mode switch.
-                    log!("capture: {}", e.message());
+                    retry.failed(&ctx.stats, e);
                     capture = None;
                 }
                 Ok((None, _)) => {}
@@ -179,6 +198,10 @@ pub fn run(settings: &Settings, ctx: &VideoContext) -> Result<(), String> {
                     Ok(()) => {
                         updated = true;
                         has_image = true;
+                        if waiting_for_image {
+                            retry.recovered(&ctx.stats);
+                            waiting_for_image = false;
+                        }
                     }
                     Err(e) => {
                         if let Err(removed) = unsafe { gfx.device.GetDeviceRemovedReason() } {
@@ -187,9 +210,7 @@ pub fn run(settings: &Settings, ctx: &VideoContext) -> Result<(), String> {
                         // An image the video processor won't take, as Desktop Duplication can hand
                         // over mid mode switch. Like a capture failure, the last image carries on
                         // while capture opens again, instead of the whole pipeline restarting.
-                        log!("video: {e}");
-                        ctx.stats.transient.store(false, Ordering::Relaxed);
-                        *ctx.stats.problem.lock().unwrap() = Some(e);
+                        retry.failed(&ctx.stats, CaptureError::Refused(e));
                         capture = None;
                     }
                 },
@@ -244,9 +265,6 @@ pub fn run(settings: &Settings, ctx: &VideoContext) -> Result<(), String> {
                     ctx.sink.video(&format, pts, key, parsed.sample);
                     ctx.stats.encoded.fetch_add(1, Ordering::Relaxed);
                     ctx.stats.running.store(true, Ordering::Relaxed);
-                    if capture.is_some() {
-                        *ctx.stats.problem.lock().unwrap() = None;
-                    }
                 }
             }
         }
@@ -268,4 +286,46 @@ pub fn run(settings: &Settings, ctx: &VideoContext) -> Result<(), String> {
     }
     ctx.stats.running.store(false, Ordering::Relaxed);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acquisition_failures_switch_apis_until_a_fresh_image_arrives() {
+        let stats = VideoStats::default();
+        let mut retry = CaptureRetry::new(CaptureMethod::Auto);
+        let fail = || CaptureError::Refused("no frame".to_owned());
+        for _ in 0..AUTO_ATTEMPTS {
+            retry.failed(&stats, fail());
+        }
+        assert!(retry.graphics);
+        assert_eq!(stats.problem.lock().unwrap().as_deref(), Some("no frame"));
+        retry.failed(&stats, fail());
+        retry.recovered(&stats);
+        assert_eq!(retry.attempts, 0);
+        assert!(stats.problem.lock().unwrap().is_none());
+        for _ in 0..AUTO_ATTEMPTS {
+            retry.failed(&stats, fail());
+        }
+        assert!(!retry.graphics);
+    }
+
+    #[test]
+    fn pauses_break_a_failure_streak_and_explicit_settings_are_respected() {
+        let stats = VideoStats::default();
+        let mut retry = CaptureRetry::new(CaptureMethod::Auto);
+        retry.failed(&stats, CaptureError::Refused("failed".to_owned()));
+        retry.failed(&stats, CaptureError::Transient("locked".to_owned()));
+        assert_eq!(retry.attempts, 0);
+        assert!(stats.transient.load(Ordering::Relaxed));
+        retry.recovered(&stats);
+        assert!(!stats.transient.load(Ordering::Relaxed));
+        let mut pinned = CaptureRetry::new(CaptureMethod::Graphics);
+        for _ in 0..AUTO_ATTEMPTS {
+            pinned.failed(&stats, CaptureError::Refused("failed".to_owned()));
+        }
+        assert!(pinned.graphics);
+    }
 }

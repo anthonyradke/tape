@@ -211,12 +211,12 @@ impl Timeline {
         let mut input = stereo;
         if gap > TOLERANCE {
             self.jump();
-            let fill = (gap as usize).min(MAX_BUFFERED);
-            self.samples.extend(std::iter::repeat_n(0.0, fill * 2));
-            if gap as usize > MAX_BUFFERED {
+            if gap > MAX_BUFFERED as i64 {
                 // Longer than anything buffered could need: start over at the new position.
                 self.samples.clear();
                 self.base = Some(at);
+            } else {
+                self.samples.extend(std::iter::repeat_n(0.0, gap as usize * 2));
             }
         } else if gap < -TOLERANCE {
             self.jump();
@@ -589,7 +589,10 @@ mod tests {
     fn huge_gap_restarts_instead_of_buffering_seconds_of_silence() {
         let mut t = Timeline::default();
         t.push(0, &[1.0, 1.0]);
+        let capacity = t.samples.capacity();
         t.push(48_000 * 3600, &[2.0, 2.0]);
+        assert_eq!(t.samples.capacity(), capacity);
+        assert_eq!((t.jumps(), t.cuts()), (1, 0));
         assert!(t.samples.len() <= 2);
         assert_eq!(pull(&mut t, 48_000 * 3600, 1), [2.0, 2.0]);
     }

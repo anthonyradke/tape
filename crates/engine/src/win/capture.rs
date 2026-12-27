@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tape_core::cursor;
 use windows::core::{IInspectable, Interface};
 use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
@@ -37,6 +37,14 @@ pub enum CaptureError {
 }
 
 impl CaptureError {
+    fn from_api(method: &str, error: windows::core::Error) -> Self {
+        let message = format!("{method}: {error}");
+        match error.code() {
+            E_ACCESSDENIED | DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_SESSION_DISCONNECTED => Self::Transient(message),
+            _ => Self::Refused(message),
+        }
+    }
+
     pub fn message(&self) -> &str {
         match self {
             CaptureError::Transient(m) | CaptureError::Refused(m) => m,
@@ -211,7 +219,7 @@ impl Capture for Duplication {
         let mut resource = None;
         // While we own the frame DXGI can track dirty regions without copying every
         // refresh into the duplication surface. Release just before the next acquire.
-        let lost = |e| CaptureError::Transient(format!("Desktop Duplication lost: {e}"));
+        let lost = |e| CaptureError::from_api("Desktop Duplication lost", e);
         self.release().map_err(lost)?;
         match unsafe { self.duplication.AcquireNextFrame(timeout_ms, &mut info, &mut resource) } {
             Ok(()) => {}
@@ -231,7 +239,7 @@ impl Capture for Duplication {
         // into the draw target so a moving or disappearing cursor leaves no trail.
         let Some(resource) = resource else { return Ok(None) };
         let source = resource.cast::<ID3D11Texture2D>().map_err(lost)?;
-        let target = self.store.copy(&self.gfx, &source).map_err(CaptureError::Transient)?;
+        let target = self.store.copy(&self.gfx, &source).map_err(CaptureError::Refused)?;
         if let Some(overlay) = self.overlay.as_mut().filter(|o| o.has_shape() && self.pointer_visible) {
             let size = (self.store.desc.Width, self.store.desc.Height);
             let _ = overlay.draw(&self.gfx, &target, self.pointer_at, size, self.turn);
@@ -260,7 +268,7 @@ pub struct GraphicsCapture {
 
 impl GraphicsCapture {
     pub fn open(gfx: &Gfx, output: &OutputInfo, show_cursor: bool) -> Result<GraphicsCapture, CaptureError> {
-        Self::try_open(gfx, output, show_cursor).map_err(|e| CaptureError::Refused(format!("Windows Graphics Capture: {e}")))
+        Self::try_open(gfx, output, show_cursor).map_err(|e| CaptureError::from_api("Windows Graphics Capture", e))
     }
 
     fn try_open(gfx: &Gfx, output: &OutputInfo, show_cursor: bool) -> windows::core::Result<GraphicsCapture> {
@@ -289,24 +297,33 @@ impl GraphicsCapture {
         Ok(GraphicsCapture { gfx: gfx.clone(), device, pool, session, size, closed, store: Store::default() })
     }
 
-    fn take(&mut self) -> Result<Option<ID3D11Texture2D>, String> {
-        // A free-threaded pool returns null rather than an error when no frame is waiting.
-        let Ok(frame) = self.pool.TryGetNextFrame() else { return Ok(None) };
+    fn take(&mut self) -> Result<Option<ID3D11Texture2D>, CaptureError> {
+        let Some(frame) = queued(self.pool.TryGetNextFrame())? else { return Ok(None) };
         // The pool has two slots. If both are ready, only copy the newer one.
-        let frame = self.pool.TryGetNextFrame().unwrap_or(frame);
-        let text = |e: windows::core::Error| e.to_string();
-        let surface = frame.Surface().map_err(text)?;
-        let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(text)?;
-        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(text)?;
-        let target = self.store.copy(&self.gfx, &texture)?;
-        let size = frame.ContentSize().map_err(text)?;
+        let frame = queued(self.pool.TryGetNextFrame())?.unwrap_or(frame);
+        let failed = |e| CaptureError::from_api("Windows Graphics Capture", e);
+        let surface = frame.Surface().map_err(failed)?;
+        let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(failed)?;
+        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(failed)?;
+        let target = self.store.copy(&self.gfx, &texture).map_err(CaptureError::Refused)?;
+        let size = frame.ContentSize().map_err(failed)?;
         if size.Width != self.size.Width || size.Height != self.size.Height {
             self.size = size;
             self.pool
                 .Recreate(&self.device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)
-                .map_err(text)?;
+                .map_err(failed)?;
         }
         Ok(Some(target))
+    }
+}
+
+// The WinRT projection represents a successful call returning a null interface as an empty
+// error. Only that means the frame pool is idle. A failing HRESULT needs capture recovery.
+fn queued(frame: windows::core::Result<Direct3D11CaptureFrame>) -> Result<Option<Direct3D11CaptureFrame>, CaptureError> {
+    match frame {
+        Ok(frame) => Ok(Some(frame)),
+        Err(e) if e.code().is_ok() => Ok(None),
+        Err(e) => Err(CaptureError::from_api("Windows Graphics Capture", e)),
     }
 }
 
@@ -324,10 +341,26 @@ impl Capture for GraphicsCapture {
         if self.closed.load(Ordering::Relaxed) {
             return Err(CaptureError::Transient("Windows Graphics Capture: monitor went away".into()));
         }
-        self.take().map_err(CaptureError::Transient)
+        self.take()
     }
 
     fn method(&self) -> &'static str {
         "Windows Graphics Capture"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::Error;
+    use windows::Win32::Foundation::E_FAIL;
+
+    #[test]
+    fn empty_frame_pool_and_failed_capture_are_different() {
+        assert!(matches!(queued(Err(Error::empty())), Ok(None)));
+        assert!(matches!(queued(Err(Error::from_hresult(E_FAIL))), Err(CaptureError::Refused(_))));
+        for reason in [E_ACCESSDENIED, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_ACCESS_LOST] {
+            assert!(matches!(queued(Err(Error::from_hresult(reason))), Err(CaptureError::Transient(_))));
+        }
     }
 }

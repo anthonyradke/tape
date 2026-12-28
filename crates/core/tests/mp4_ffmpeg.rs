@@ -184,9 +184,20 @@ fn aac_frames() -> Vec<Vec<u8>> {
 /// Stream like the engine's: `base_*` shift everything along the timeline as a long-running
 /// engine would, and audio starts `audio_lag` samples after the first frame.
 fn stream(codec: Codec, audio_tracks: usize, audio_lag: i64) -> (Tracks, Vec<Packet>) {
-    let frames = encode(codec, "640x360", FRAMES, GOP, &[]);
+    // All stream tests use the same raw inputs. Encode once per format, but
+    // parse, mux and decode each test's own packets and output independently.
+    static H264: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    static HEVC: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    static AV1: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    static AAC: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    let source = match codec {
+        Codec::H264 => &H264,
+        Codec::Hevc => &HEVC,
+        Codec::Av1 => &AV1,
+    };
+    let frames = source.get_or_init(|| encode(codec, "640x360", FRAMES, GOP, &[]));
     assert_eq!(frames.len(), FRAMES);
-    let aac = aac_frames();
+    let aac = AAC.get_or_init(aac_frames);
     const BASE_SECONDS: i64 = 1000;
     let base_video = BASE_SECONDS * FPS as i64;
     let base_audio = BASE_SECONDS * 48_000 + audio_lag;

@@ -161,6 +161,7 @@ fn main() {
             share::unshare,
             share::copy_text,
             library::clip_info,
+            library::frame_times,
             library::trim_clip,
             library::repair_clip,
             library::delete_clip,

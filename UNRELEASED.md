@@ -2,6 +2,7 @@
 
 - Search Clips by game or filename with Ctrl+F or /. Sort by size, date or name, see how much space the results take up, and find unfinished recordings you can repair.
 - Change playback speed in the player's More menu. Jump between recording markers with `[` and `]`.
+- Step through frames with `,` and `.` at the video's own timing, including where a replay held one frame for several ticks.
 - Large libraries open and filter faster. The gallery checks for unfinished recordings in the background and loads thumbnails near the visible rows. Fixed black thumbnails after seeking.
 - Stars stay in sync between the main window and the overlay. If you edit the library in one window during playback in the other, the gallery refreshes when you close the player.
 - Changing capture settings no longer scans the library. Switching folders clears the previous gallery immediately.

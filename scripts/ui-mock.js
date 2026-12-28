@@ -124,6 +124,11 @@
           view.clips.find((x) => x.path === args.path).unfinished = false;
           return 20;
         }
+        if (cmd === "frame_times") {
+          const at = Math.floor(args.at * 30);
+          const first = Math.max(0, at - 63);
+          return Array.from({ length: Math.min(at + 65, 600) - first }, (_, i) => (first + i) / 30);
+        }
         if (cmd === "clip_info" && view.clips.find((x) => x.path === args.path)?.unfinished) throw "Can't trim this file: this file was never finished, so it can't be trimmed.";
         if (cmd === "clip_info") return { duration: 20, keyframes: Array.from({ length: 10 }, (_, i) => i * 2), markers: [5.3, 12.8] };
         if (cmd === "trim_clip") {

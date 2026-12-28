@@ -96,6 +96,14 @@ pub async fn clip_info(app: AppHandle, path: String) -> Result<Info, String> {
     }).await.map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+pub async fn frame_times(app: AppHandle, path: String, at: f64) -> Result<Vec<f64>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = check(&app, &path)?;
+        trim::frame_times(&path, at).map_err(|e| format!("Can't read frame times: {e}."))
+    }).await.map_err(|e| e.to_string())?
+}
+
 /// Saves the part between `start` and `end` seconds as a new file beside the original, which is
 /// left as it was. Returns the new file's path.
 #[tauri::command]

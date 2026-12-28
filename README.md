@@ -46,6 +46,7 @@ OBS or ffmpeg underneath. It was written after the NVIDIA app's instant replay k
 - Press Ctrl+F or / in Clips to search, Enter to play the first match and Esc to clear the search.
   Down moves focus into the results. Use the arrow keys to browse or Home and End to jump to either end.
   In the player, P and N follow the current order. Choose a speed from 0.25× to 2× in the More menu.
+  Press `,` or `.` to step back or forward one frame, following the video’s actual timestamps.
 - Trimming in the player without re-encoding. The cut is saved as a new file beside the original and starts on the
   keyframe at or before the chosen point, at most two seconds early with tape's own clips.
 - Starring, renaming and deleting from the player, with keyboard shortcuts. Stars stay in sync between the

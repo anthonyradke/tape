@@ -903,6 +903,7 @@ const Gallery = (() => {
     closeMenu();
     details = null;
     opening = null;
+    frames = null;
     currentPath = clip.path;
     const v = video();
     $("player-note").hidden = true;
@@ -997,6 +998,7 @@ const Gallery = (() => {
     closeMenu();
     details = null;
     opening = null;
+    frames = null;
     currentPath = null;
     player().hidden = true;
     $("player-scrim").hidden = true;
@@ -1454,7 +1456,6 @@ const Gallery = (() => {
 
   // ---------- keys ----------
 
-  const FRAME = 1 / 60; // the player can't tell the frame rate; tape records 60 fps by default
   const KEY_HELP = "Keys: Space play/pause · J/L back/forward 10 s · K pause · ←/→ 5 s · , and . one frame · [ and ] previous/next marker · I/O trim start/end · Delete (twice) moves to the Recycle Bin";
 
   function seek(by) {
@@ -1465,6 +1466,50 @@ const Gallery = (() => {
     // jumping back, so the next I or O can land on it.
     if (trim && (t < trim.start || t >= trim.end)) v.pause();
     v.currentTime = t;
+  }
+
+  // Hold a small window of presentation times. The capture rate can change between
+  // clips and a static frame can last for many ticks. Only frame stepping needs this read.
+  let frames = null;
+  async function stepFrame(by) {
+    const clip = playing();
+    const v = video();
+    if (!clip || clip.unfinished || !v.readyState) return;
+    v.pause();
+    const at = v.currentTime;
+    const indexAt = (times) => at >= v.duration ? times.length : after(times, at + 1e-6) - 1;
+    // Chromium truncates seeks to microseconds, but rounds decoded timestamps.
+    // Land just inside the frame or an exact 2/30 s seek can still display 1/30 s.
+    const land = (t) => { v.currentTime = t === 0 ? 0 : t + 0.000002; };
+    if (frames?.key === clip.key) {
+      if (!frames.times && frames.at === at) {
+        frames.by += by;
+        return;
+      }
+      const times = frames.times;
+      if (times && at >= times[0] - 1e-6 && at <= times.at(-1) + 3e-6) {
+        const next = times[indexAt(times) + by];
+        if (next != null) {
+          land(next);
+          return;
+        }
+      }
+    }
+    const mine = (frames = { key: clip.key, at, by });
+    try {
+      mine.times = await invoke("frame_times", { path: clip.path, at });
+    } catch (err) {
+      if (frames === mine) {
+        frames = null;
+        toast(String(err), true);
+      }
+      return;
+    }
+    // A drag on the seek bar, pressing Play or opening another clip wins over a slow disk.
+    if (frames !== mine || playing()?.key !== clip.key || !v.paused || Math.abs(v.currentTime - at) > 1e-6) return;
+    if (!mine.by || !mine.times.length) return;
+    const target = indexAt(mine.times) + mine.by;
+    land(mine.times[Math.max(0, Math.min(target, mine.times.length - 1))]);
   }
 
   async function trimEdge(edge) {
@@ -1502,8 +1547,8 @@ const Gallery = (() => {
       l: () => seek(10),
       ArrowLeft: () => seek(-5),
       ArrowRight: () => seek(5),
-      ",": () => (v.pause(), seek(-FRAME)),
-      ".": () => (v.pause(), seek(FRAME)),
+      ",": () => stepFrame(-1),
+      ".": () => stepFrame(1),
       i: () => trimEdge("start"),
       o: () => trimEdge("end"),
       "[": () => jumpMarker(-1),

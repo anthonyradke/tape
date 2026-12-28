@@ -42,6 +42,55 @@ function controlResponses() {
   });
 }
 
+// The live WebView test checks the decoder. Here we control the playhead and simulate
+// a slow index read while the user steps, drags the seek bar or closes the player.
+async function checkFrameKeys(page, tiles) {
+  const time = () => page.locator("#player-video").evaluate((v) => v.currentTime);
+  const press = (key) => page.keyboard.press(key);
+  await tiles.first().click();
+  await page.evaluate(() => {
+    Object.defineProperties(document.querySelector("#player-video"), {
+      readyState: { configurable: true, value: 4 },
+      currentTime: { configurable: true, writable: true, value: 0 },
+      duration: { configurable: true, value: 20 },
+    });
+    test.hold = "frame_times";
+  });
+  await press(".");
+  await page.waitForFunction(() => !!test.release);
+  await press(".");
+  await page.evaluate(() => test.release());
+  assert.ok(Math.abs(await time() - 2 / 30) < 1e-5);
+  await press(",");
+  assert.ok(Math.abs(await time() - 1 / 30) < 1e-5);
+  assert.equal(await page.evaluate(() => __mock.calls.filter((cmd) => cmd === "frame_times").length), 1);
+  for (const close of [false, true]) {
+    await page.evaluate(() => {
+      document.querySelector("#player-video").currentTime = 10;
+      test.hold = "frame_times";
+    });
+    await press(".");
+    await page.waitForFunction(() => !!test.release);
+    if (close) {
+      await page.evaluate(() => Gallery.stop());
+      await tiles.nth(1).click();
+    }
+    // A different clip at exactly the same time must still reject the old response.
+    const nextTime = close ? 10 : 12;
+    await page.evaluate((t) => {
+      document.querySelector("#player-video").currentTime = t;
+      test.release();
+    }, nextTime);
+    assert.equal(await time(), nextTime);
+    await page.evaluate(() => Gallery.stop());
+    if (!close) await tiles.first().click();
+  }
+  await page.evaluate(() => {
+    const v = document.querySelector("#player-video");
+    for (const k of ["readyState", "currentTime", "duration"]) delete v[k];
+  });
+}
+
 async function check(browser, overlay) {
   const file = overlay ? "overlay.html" : "index.html";
   const page = await browser.newPage({ viewport: { width: 1040, height: 720 } });
@@ -67,6 +116,7 @@ async function check(browser, overlay) {
       await page.locator('.nav-tab[data-tab-name="gallery"]').click();
     }
     await tiles.first().waitFor();
+    await checkFrameKeys(page, tiles);
     await tiles.first().click();
     await page.evaluate(() => { test.hold = "clip_info"; });
     await page.locator("#player-trim-btn").click();
@@ -116,7 +166,7 @@ async function check(browser, overlay) {
     assert.match(await tiles.first().getAttribute("data-play"), /^C\//);
     assert.equal(await page.evaluate(() => Cloud.source({ key: "abc" }, { start: 1.5, end: 4.25 })), "abc@v2-1500-4250");
     assert.deepEqual(errors, []);
-    console.log(file, "passed delayed reads, playback refresh, folder changes and selection keys");
+    console.log(file, "passed frame keys, delayed reads, playback refresh, folder changes and selection keys");
   } finally {
     await page.close();
   }

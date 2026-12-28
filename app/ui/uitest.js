@@ -99,6 +99,37 @@
     const sizes = new Map(recent.clips.map((c) => [c.path, c.bytes]));
     const sorted = paths().map((p) => sizes.get(p));
     check(sorted[0] >= sorted[1] && sorted[1] >= sorted[2], "sort by size");
+    // Step in both directions through the real asset protocol and WebView2 decoder.
+    // Ask for two steps before the first index read can return.
+    const frames = await invoke("frame_times", { path: renamed, at: 0 });
+    check(frames.length >= 3, "missing frame times");
+    Gallery.play(renamed);
+    const player = $("player-video");
+    player.pause();
+    // currentTime can match while the previous frame is still on screen.
+    let shown, callback;
+    function presented(_, frame) {
+      shown = frame.mediaTime;
+      callback = player.requestVideoFrameCallback(presented);
+    }
+    callback = player.requestVideoFrameCallback(presented);
+    const waitForFrame = async (t) => {
+      for (let i = 0; i < 200; i++) {
+        if (!player.seeking && Math.abs(shown - t) < 0.001) return;
+        await sleep(25);
+      }
+      throw new Error(`Gallery: expected frame at ${t}, showed ${shown} at ${player.currentTime}`);
+    };
+    const press = (key) => document.body.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    await waitForFrame(0);
+    press(".");
+    press(".");
+    await waitForFrame(frames[2]);
+    press(",");
+    await waitForFrame(frames[1]);
+    player.cancelVideoFrameCallback(callback);
+    check(player.paused, "stepping resumed playback");
+    Gallery.stop();
     await showTab("capture");
   }
 

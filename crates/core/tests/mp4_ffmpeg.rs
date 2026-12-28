@@ -501,6 +501,9 @@ fn dropped_frames_keep_later_frames_on_time() {
     packets.retain(|p| !(1000 * 60 + 10..1000 * 60 + 40).contains(&p.pts));
     let path = tmp("drops.mp4");
     clip(&path, &tracks, &packets);
+    let times = tape_core::mp4::trim::frame_times(&path, 0.5).unwrap();
+    assert_eq!(times[9], 9.0 / 60.0);
+    assert_eq!(times[10], 40.0 / 60.0);
     let info = probe(&path);
     // Counted as packets: this test cuts reference frames out of a finished stream, which a real
     // dropped frame (never encoded) doesn't do, so the decoder may discard a damaged frame.
@@ -656,6 +659,12 @@ fn trimming_a_file_with_b_frames() {
     ]);
     let i = info(&path).unwrap();
     assert_eq!(i.keyframes, [0.0, 2.0, 4.0]);
+    // A bounded window, in display order despite the encoder's reordered frames.
+    let times = tape_core::mp4::trim::frame_times(&path, 3.0).unwrap();
+    assert_eq!(times.len(), 128);
+    for (i, t) in times.iter().enumerate() {
+        assert!((t - (117 + i) as f64 / 60.0).abs() < 1e-8);
+    }
     let out = tmp("trim-bframes-out.mp4");
     let (begin, _) = trim(&path, &out, 2.5, 5.0).unwrap();
     assert_eq!(begin, 2.0);

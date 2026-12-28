@@ -648,6 +648,65 @@ pub fn info(path: &Path) -> io::Result<Info> {
     Ok(Info { duration, keyframes, markers })
 }
 
+/// Presentation times around the playhead for the player's frame keys. Give it enough
+/// neighbors to step repeatedly without sending the whole recording across IPC. A long
+/// stretch of constant frame timing only needs a little arithmetic at the playhead.
+pub fn frame_times(path: &Path, at: f64) -> io::Result<Vec<f64>> {
+    use std::collections::BTreeSet;
+
+    if !at.is_finite() || at < 0.0 {
+        return Err(invalid("invalid playhead time"));
+    }
+    const KEEP: usize = 64;
+    let index = read_index(&mut File::open(path)?)?;
+    let movie = read_movie(&index)?;
+    let video = &movie.tracks[movie.video];
+    let track = &video.track;
+    let origin = track.empty as f64 / movie.timescale as f64;
+    let stop = track.stop(movie.timescale);
+    let seconds = |pts: i64| origin + (pts as i128 - track.media_time as i128) as f64 / track.timescale as f64;
+    // Runs are ordered by decode time. B-frames can precede an earlier run on screen.
+    let mut before = BTreeSet::new();
+    let mut after = BTreeSet::new();
+    for run in video.table.timeline() {
+        if run.delta == 0 {
+            continue;
+        }
+        let pts = run.dts + track.offset(&run.sample(run.first));
+        let step = run.delta as i64;
+        let time = |i: usize| (pts + i as i64 * step).max(track.media_time);
+        let first = seconds(pts);
+        let lower_bound = |t: f64| {
+            (((t - first) * track.timescale as f64 / step as f64).ceil() as usize).min(run.end - run.first)
+        };
+        // Exclude samples outside the movie edit. Allow a microsecond for browser time rounding.
+        let end = lower_bound(stop - 1e-6);
+        // If an edit begins partway through a held frame, that frame is visible at its start.
+        let skip = (track.media_time as i128 - pts as i128).max(0) / step as i128;
+        let begin = skip.min(end as i128) as usize;
+        let split = if at < origin { begin } else { lower_bound(at + 1e-6).clamp(begin, end) };
+        for stamp in (begin..split).rev().map(time) {
+            if before.len() == KEEP && stamp <= *before.first().unwrap() {
+                break;
+            }
+            before.insert(stamp);
+            if before.len() > KEEP {
+                before.pop_first();
+            }
+        }
+        for stamp in (split..end).map(time) {
+            if after.len() == KEEP && stamp >= *after.last().unwrap() {
+                break;
+            }
+            after.insert(stamp);
+            if after.len() > KEEP {
+                after.pop_last();
+            }
+        }
+    }
+    Ok(before.into_iter().chain(after).map(seconds).collect())
+}
+
 /// Which samples of a track the trimmed file keeps.
 pub(super) struct Cut<'a> {
     pub track: &'a Track,
@@ -1318,6 +1377,27 @@ mod tests {
                 o.u32(value);
             }
         });
+    }
+
+    #[test]
+    fn frame_steps_follow_presentation_time_and_skip_hidden_samples() {
+        let path = crafted("frame-steps.mp4", |o| {
+            stsz(o, 1, 10);
+            time_entries(o, b"stts", 0, &[(2, 1), (1, 4), (7, 1)]);
+            time_entries(o, b"ctts", 1, &[(1, 0), (1, 2), (1, u32::MAX), (7, 0)]);
+        });
+        let times = [0.0, 0.1, 0.3, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2];
+        for at in [0.0, 0.1, 0.48, 0.9, 1.2, 1.3] {
+            assert_eq!(frame_times(&path, at).unwrap(), times);
+        }
+        assert!(frame_times(&path, f64::NAN).is_err());
+        let path = crafted_with("frame-edit.mp4", &[(600, 3)], one_keyframe);
+        assert_eq!(frame_times(&path, 0.2).unwrap(), [0.0, 0.1, 0.2, 0.3, 0.4, 0.5]);
+        let held = crafted_with("frame-hold.mp4", &[(400, 3)], |o| {
+            stsz(o, 1, 10);
+            time_entries(o, b"stts", 0, &[(1, 4), (9, 1)]);
+        });
+        assert_eq!(frame_times(&held, 0.2).unwrap(), [0.0, 0.1, 0.2, 0.3]);
     }
 
     #[test]

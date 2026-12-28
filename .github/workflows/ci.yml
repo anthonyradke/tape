@@ -85,6 +85,13 @@ jobs:
       - name: Build
         run: cargo build --release -p tape
 
+      - name: Check that the D-Bus audit exception cannot affect the Windows build
+        shell: pwsh
+        run: |
+          $deps = cargo tree --locked --offline -p tape --edges normal,build --prefix none
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($deps -match '^zbus ') { throw "Remove the RUSTSEC-2026-0724 exception and review zbus before shipping" }
+
       # The app's own unit tests (updater, share links, paths, cues), in the release profile so they
       # reuse the build above.
       - name: App tests

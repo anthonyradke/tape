@@ -1,0 +1,5 @@
+[advisories]
+# Only the Linux D-Bus backend of tauri-plugin-single-instance uses zbus.
+# Tape ships on Windows. CI rejects zbus in the Windows dependency tree.
+# Remove when the plugin can use zbus >= 6.9.0 (tauri-apps/plugins-workspace#3716).
+ignore = ["RUSTSEC-2026-0724"]

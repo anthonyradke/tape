@@ -4,7 +4,7 @@
 //! `moov` in memory, and writes a new file next to it that replaces the old one when done.
 
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
 
@@ -176,21 +176,14 @@ pub fn faststart(path: &Path) -> io::Result<bool> {
     shift_offsets(&mut index[header..], moov_len, &(insert..moov_start))?;
 
     let end = file.metadata()?.len();
-    let temporary = path.with_extension("faststart.tmp");
-    let temp = File::create_new(&temporary)?;
-    let result = (|| {
-        let mut out = BufWriter::with_capacity(1 << 20, temp);
-        copy_range(&mut file, &mut out, 0, insert)?;
+    let (temporary, ()) = super::stage(path, ".faststart.tmp", |out| {
+        copy_range(&mut file, out, 0, insert)?;
         out.write_all(&index)?;
-        copy_range(&mut file, &mut out, insert, moov_start - insert)?;
-        copy_range(&mut file, &mut out, moov_start + moov_len, end - moov_start - moov_len)?;
-        out.into_inner().map_err(|e| e.into_error())?.sync_all()
-    })();
+        copy_range(&mut file, out, insert, moov_start - insert)?;
+        copy_range(&mut file, out, moov_start + moov_len, end - moov_start - moov_len)
+    })?;
     drop(file);
-    if let Err(e) = result.and_then(|()| std::fs::rename(&temporary, path)) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(e);
-    }
+    temporary.persist(path).map_err(|e| e.error)?;
     Ok(true)
 }
 
@@ -278,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn deeply_nested_boxes_and_busy_temporary_files_are_refused() {
+    fn deeply_nested_boxes_are_refused() {
         let mut nested = index(false, &[0]);
         for _ in 0..8 {
             let mut parent = Vec::new();
@@ -286,15 +279,20 @@ mod tests {
             nested = parent;
         }
         assert!(shift_offsets(&mut nested, 1, &(0..1000)).is_err());
+    }
 
+    #[test]
+    fn retry_skips_an_existing_temporary_file() {
         let mut data = Vec::new();
         bx(&mut data, b"mdat", |o| o.extend_from_slice(b"DATA"));
         data.extend_from_slice(&index(false, &[8]));
         let path = file_with("busy.mp4", &data);
         let temp = path.with_extension("faststart.tmp");
         std::fs::write(&temp, b"another writer").unwrap();
-        assert!(faststart(&path).is_err());
-        assert_eq!(std::fs::read(path).unwrap(), data);
+        assert!(faststart(&path).unwrap());
+        let mut expected = index(false, &[8 + index(false, &[8]).len() as u64]);
+        expected.extend_from_slice(&data[..12]);
+        assert_eq!(std::fs::read(path).unwrap(), expected);
         assert_eq!(std::fs::read(temp).unwrap(), b"another writer");
     }
 

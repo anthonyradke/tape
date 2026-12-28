@@ -44,7 +44,6 @@ struct TrackState {
     fragment: Vec<Sample>,
     /// Newest sample, held back because its duration is the gap to the next one.
     held: Option<(i64, bool, Arc<Vec<u8>>)>,
-    last_duration: u32,
     /// Decode time of the first sample in `fragment`.
     fragment_start: i64,
     started: bool,
@@ -82,7 +81,6 @@ impl<W: Write + Seek> Mp4Writer<W> {
         bx(&mut head, b"free", |o| o.zeros(8));
         out.write_all(&head)?;
         out.flush()?;
-        let default_gap = |t: &Table| if matches!(t.kind, Kind::Video { .. }) { 1 } else { crate::packet::AAC_FRAME as u32 };
         Ok(Mp4Writer {
             init_moov_body: head[init_moov_at as usize + 8..mdat_header_at as usize].to_vec(),
             pos: head.len() as u64,
@@ -93,7 +91,6 @@ impl<W: Write + Seek> Mp4Writer<W> {
                     origin: 0,
                     fragment: Vec::new(),
                     held: None,
-                    last_duration: default_gap(&table),
                     fragment_start: 0,
                     started: false,
                     table,
@@ -163,7 +160,6 @@ impl<W: Write + Seek> Mp4Writer<W> {
         let t = &mut self.tracks[packet.track as usize];
         if let Some((pts, key, data)) = t.held.take() {
             let duration = packet.pts.saturating_sub(pts).clamp(1, u32::MAX as i64) as u32;
-            t.last_duration = duration;
             t.fragment.push(Sample { duration, key, data });
             if packet.track == 0 {
                 self.fragment_video_ticks += duration as i64;
@@ -283,7 +279,10 @@ impl<W: Write + Seek> Mp4Writer<W> {
         self.check()?;
         for t in &mut self.tracks {
             if let Some((_, key, data)) = t.held.take() {
-                t.fragment.push(Sample { duration: t.last_duration, key, data });
+                // A gap before the last picture doesn't repeat after it. The
+                // mixer drains through exactly one video tick past that picture.
+                let duration = if matches!(t.table.kind, Kind::Video { .. }) { 1 } else { crate::packet::AAC_FRAME as u32 };
+                t.fragment.push(Sample { duration, key, data });
             }
         }
         self.flush_fragment()?;
@@ -477,6 +476,21 @@ mod tests {
             i += size as usize;
         }
         out
+    }
+
+    #[test]
+    fn recording_does_not_repeat_a_gap_before_the_last_frame() {
+        let mut t = tracks();
+        t.video.fps = 60;
+        let mut w = Mp4Writer::new(Cursor::new(Vec::new()), &t).unwrap();
+        for n in (0..60).chain([65]) {
+            w.push(&frame(n), 60).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gap.mp4");
+        let (recording, _) = w.finish().unwrap();
+        std::fs::write(&path, recording.into_inner()).unwrap();
+        assert!((crate::mp4::trim::info(&path).unwrap().duration - 66.0 / 60.0).abs() < 1e-9);
     }
 
     #[test]

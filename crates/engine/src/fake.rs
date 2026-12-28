@@ -28,6 +28,7 @@ fn read_frames(path: &str) -> Vec<Vec<u8>> {
     out
 }
 
+#[cfg_attr(test, derive(Default))]
 pub struct Fake {
     video: Vec<Vec<u8>>,
     audio: Arc<Vec<Vec<u8>>>,

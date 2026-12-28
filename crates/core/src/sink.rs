@@ -1,7 +1,7 @@
 //! Where encoded packets go. One encoder session feeds the replay ring and, when recording, the
 //! file, so turning recording on costs nothing extra on the GPU.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,6 +32,28 @@ impl Clip {
 
     pub fn write_to(&self, out: impl std::io::Write) -> std::io::Result<u64> {
         crate::mp4::write_clip_until(out, &self.tracks, self.packets(), Some(self.end_us))
+    }
+
+    /// Publish the complete file without replacing an existing movie. Concurrent
+    /// saves race only for the final name. A retry doesn't rewrite the video.
+    pub fn save_to(&self, path: &Path) -> std::io::Result<(PathBuf, u64)> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let (mut part, bytes) = crate::mp4::stage(path, ".DVR.part", |out| self.write_to(out))?;
+        let mut candidate = path.to_path_buf();
+        let mut number = 1;
+        loop {
+            match part.persist_noclobber(&candidate) {
+                Ok(()) => return Ok((candidate, bytes)),
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    part = e.path;
+                    number += 1;
+                    candidate = crate::naming::numbered(path, number);
+                }
+                Err(e) => return Err(e.error),
+            }
+        }
     }
 }
 
@@ -451,7 +473,6 @@ pub fn continued(path: &std::path::Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::packet::Codec;
-    use std::path::Path;
 
     fn format(config: u8) -> VideoFormat {
         VideoFormat { codec: Codec::H264, width: 16, height: 16, fps: 10, config: vec![config] }
@@ -526,6 +547,34 @@ mod tests {
         let second = sink.clip(10).unwrap();
         assert_eq!(second.packets().count(), 1);
         assert_eq!(second.packets().next().unwrap().pts, 20);
+    }
+
+    #[test]
+    fn simultaneous_saves_keep_their_own_movies_and_never_replace_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("game.DVR.mp4");
+        std::fs::write(&path, b"earlier movie").unwrap();
+        std::fs::write(path.with_extension("part"), b"another save").unwrap();
+        let save = |tag| {
+            let sink = Sink::new(true, 10);
+            sink.video(&format(1), 0, true, vec![tag; 32]);
+            let clip = sink.clip(10).unwrap();
+            let (saved, bytes) = clip.save_to(&path).unwrap();
+            let contents = std::fs::read(&saved).unwrap();
+            assert_eq!(contents.len() as u64, bytes);
+            assert!(contents.ends_with(&[tag; 32]));
+            saved
+        };
+        let mut files = std::thread::scope(|scope| {
+            let first = scope.spawn(|| save(42));
+            let second = save(43);
+            [first.join().unwrap(), second]
+        });
+        files.sort();
+        assert_eq!(files, [dir.path().join("game (2).DVR.mp4"), dir.path().join("game (3).DVR.mp4")]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"earlier movie");
+        assert_eq!(std::fs::read(path.with_extension("part")).unwrap(), b"another save");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
     }
 
     #[test]

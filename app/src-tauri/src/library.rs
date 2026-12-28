@@ -104,7 +104,7 @@ pub async fn trim_clip(app: AppHandle, path: String, start: f64, end: f64) -> Re
     let reserved = Reserved::new(&path);
     let to = reserved.0.clone();
     let made = to.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || trim::trim(&path, &made, start, end))
+    let result = tauri::async_runtime::spawn_blocking(move || trim::trim_new(&path, &made, start, end))
         .await
         .map_err(|e| e.to_string())?;
     match result {

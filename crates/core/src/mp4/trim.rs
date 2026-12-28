@@ -13,7 +13,7 @@
 //! for the player to show and snap to, and the trimmed file keeps the ones inside the cut.
 
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
 
@@ -696,6 +696,15 @@ pub fn snap(info: &Info, start: f64) -> f64 {
 /// Writes `from` between `start` and `end` seconds to `to` (replacing it if it exists) and returns
 /// where the copy really starts and ends in the original's time.
 pub fn trim(from: &Path, to: &Path, start: f64, end: f64) -> io::Result<(f64, f64)> {
+    trim_to(from, to, start, end, true)
+}
+
+/// Like `trim`, refusing to replace a file created after the gallery chose a name.
+pub fn trim_new(from: &Path, to: &Path, start: f64, end: f64) -> io::Result<(f64, f64)> {
+    trim_to(from, to, start, end, false)
+}
+
+fn trim_to(from: &Path, to: &Path, start: f64, end: f64, replace: bool) -> io::Result<(f64, f64)> {
     if !start.is_finite() || end.is_nan() || end <= start {
         return Err(invalid("nothing between those times"));
     }
@@ -784,10 +793,7 @@ pub fn trim(from: &Path, to: &Path, start: f64, end: f64) -> io::Result<(f64, f6
         new_moov(&index.moov, ts, &cuts, wide, Some(&chapters))
     })?;
 
-    let temporary = to.with_extension("trim.tmp");
-    let temp = File::create_new(&temporary)?;
-    let result = (|| {
-        let mut out = BufWriter::with_capacity(1 << 20, temp);
+    let (temporary, ()) = super::stage(to, ".trim.tmp", |out| {
         out.write_all(ftyp)?;
         out.write_all(&moov)?;
         out.write_all(&1u32.to_be_bytes())?;
@@ -801,7 +807,7 @@ pub fn trim(from: &Path, to: &Path, start: f64, end: f64) -> io::Result<(f64, f6
                     Some((start, len)) if start + len == s.offset => Some((start, len + s.size as u64)),
                     other => {
                         if let Some((start, len)) = other {
-                            copy(&mut source, &mut out, start, len)?;
+                            copy(&mut source, out, start, len)?;
                         }
                         Some((s.offset, s.size as u64))
                     }
@@ -809,14 +815,15 @@ pub fn trim(from: &Path, to: &Path, start: f64, end: f64) -> io::Result<(f64, f6
             }
         }
         if let Some((start, len)) = run {
-            copy(&mut source, &mut out, start, len)?;
+            copy(&mut source, out, start, len)?;
         }
-        out.into_inner().map_err(|e| e.into_error())?.sync_all()
-    })();
-    if let Err(e) = result.and_then(|()| std::fs::rename(&temporary, to)) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(e);
-    }
+        Ok(())
+    })?;
+    if replace {
+        temporary.persist(to)
+    } else {
+        temporary.persist_noclobber(to)
+    }.map_err(|e| e.error)?;
     Ok((begin, finish))
 }
 
@@ -892,10 +899,15 @@ pub(super) fn new_moov(moov: &[u8], ts: u32, cuts: &[Cut], wide: bool, chapters:
         }
         Ok(())
     })?;
-    if out.len() as u64 > MAX_MOOV {
-        return Err(invalid("index too large"));
-    }
+    check_index_size(out.len() as u64)?;
     Ok(out)
+}
+
+/// MAX_MOOV bounds allocations from untrusted file headers. A recording's
+/// reconstructed tables can legitimately exceed it. Like the recording writer,
+/// we emit a normal box with a 32-bit length.
+fn check_index_size(bytes: u64) -> io::Result<()> {
+    u32::try_from(bytes).map(|_| ()).map_err(|_| invalid("index too large"))
 }
 
 fn new_udta(o: &mut Vec<u8>, udta: &Child, chapters: &[(f64, String)]) -> io::Result<()> {
@@ -1271,10 +1283,11 @@ mod tests {
             stsz(o, 1, 10);
         });
         // A folder with something in it can't be replaced by a file.
-        let to = path.with_file_name("taken.mp4");
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("taken.mp4");
         std::fs::create_dir_all(to.join("inside")).unwrap();
         assert!(trim(&path, &to, 0.0, 1.0).is_err());
-        assert!(!to.with_extension("trim.tmp").exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     fn stts(o: &mut Vec<u8>, count: u32) {
@@ -1401,14 +1414,33 @@ mod tests {
     }
 
     #[test]
-    fn an_existing_temporary_file_is_left_alone() {
+    fn generated_recording_index_can_exceed_the_input_allocation_limit() {
+        let video_sizes = 14 * 3600 * 360 * 4;
+        assert!(video_sizes > MAX_MOOV);
+        check_index_size(video_sizes).unwrap();
+        assert!(check_index_size(u32::MAX as u64 + 1).is_err());
+    }
+
+    #[test]
+    fn gallery_trim_never_replaces_a_file_that_won_the_name() {
+        let path = crafted("late.mp4", one_keyframe);
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("late trim.mp4");
+        std::fs::write(&to, b"another movie").unwrap();
+        assert_eq!(trim_new(&path, &to, 0.0, 1.0).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(to).unwrap(), b"another movie");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn retry_skips_an_existing_temporary_file() {
         let path = crafted("busy.mp4", one_keyframe);
         let out = path.with_file_name("busy-cut.mp4");
         let other = out.with_extension("trim.tmp");
         std::fs::write(&other, b"another trim").unwrap();
-        assert!(trim(&path, &out, 0.0, 1.0).is_err());
+        trim(&path, &out, 0.0, 1.0).unwrap();
         assert_eq!(std::fs::read(other).unwrap(), b"another trim");
-        assert!(!out.exists());
+        assert_eq!(info(&out).unwrap().keyframes.len(), 1);
     }
 
     #[test]

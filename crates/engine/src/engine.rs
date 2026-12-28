@@ -1,6 +1,6 @@
 use std::io::{BufRead, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -159,7 +159,7 @@ struct Engine {
     game: Option<String>,
     /// Encoder settings changed during a recording, to apply from `requested` when it stops.
     deferred: bool,
-    /// A restart requested before the previous file's mixer can switch settings.
+    /// A restart requested while settings are pending or the previous workers are retiring.
     queued_recording: Option<PathBuf>,
     /// Live bitrate for the video thread, see `VideoContext::bitrate_mbps`.
     bitrate: Arc<AtomicU32>,
@@ -194,6 +194,55 @@ struct Engine {
 }
 
 impl Engine {
+    fn new(backend: Arc<dyn Backend>, events: Sender<Event>) -> Self {
+        let settings = Settings::default();
+        let sink = Sink::new(settings.replay, settings.replay_seconds);
+        let ram_limit = total_ram_bytes().map(|ram| {
+            let limit = replay_limit(ram);
+            log!("replay buffer limited to {} MB", limit / 1_000_000);
+            limit.min(usize::MAX as u64) as usize
+        });
+        sink.set_memory_limit(ram_limit);
+        Self {
+            sinks: Sinks::new(vec![sink.clone()]),
+            extras: Vec::new(),
+            monitors: Vec::new(),
+            ram_limit,
+            sink,
+            backend,
+            requested: settings.clone(),
+            game: None,
+            deferred: false,
+            queued_recording: None,
+            bitrate: Arc::new(AtomicU32::new(settings.bitrate_mbps)),
+            clock: Clock::new(),
+            events,
+            saves: Vec::new(),
+            video: None,
+            audio: None,
+            stats: Arc::default(),
+            audio_shared: Arc::new(AudioShared {
+                system_volume: AtomicU32::new(settings.system_volume),
+                mic_volume: AtomicU32::new(settings.mic_volume),
+                mic_delay_ms: AtomicU32::new(settings.mic_delay_ms),
+                system: Mutex::new(None),
+                mic: Mutex::new(None),
+                ..Default::default()
+            }),
+            restarts: Arc::default(),
+            configured: false,
+            games: Tracker::default(),
+            settings,
+            last_bytes: 0,
+            last_frames: 0,
+            last_sample: Instant::now(),
+            rate_fps: 0.0,
+            rate_kbps: 0,
+            quality: Meter::new(Instant::now(), QualityCounts::default()),
+            reported: Vec::new(),
+        }
+    }
+
     fn wants_pipeline(&self) -> bool {
         self.configured && (self.settings.replay || self.sink.is_recording())
     }
@@ -558,8 +607,8 @@ impl Engine {
                 thread::sleep(Duration::from_millis(10));
             }
             save_clips(targets, seconds, request, &events, |tag, clip| {
-                let path = naming::output_path(&folder, &game, ClipKind::Replay, when, tag);
-                let bytes = write_file(&path, clip)?;
+                let name = naming::file_name(&game, ClipKind::Replay, when, tag);
+                let (path, bytes) = clip.save_to(&folder.join(&game).join(name)).map_err(|e| e.to_string())?;
                 log!("saved clip {} ({bytes} bytes)", path.display());
                 Ok((path.display().to_string(), bytes))
             });
@@ -577,7 +626,9 @@ impl Engine {
             let game = self.game_for(RECENT_GAME);
             let name = naming::file_name(&game, ClipKind::Recording, chrono::Local::now(), None);
             let path = self.folder().join(&game).join(name);
-            if self.deferred {
+            // A retiring worker may still be inside frame acquisition. It must
+            // never consume the keyframe request for the next recording.
+            if self.deferred || self.stopping() {
                 self.queued_recording = Some(path);
             } else {
                 self.sink.start_recording(path);
@@ -648,7 +699,7 @@ impl Engine {
         if self.ready_to_apply() && !self.stopping() {
             self.configure(self.requested.clone());
         }
-        if !self.deferred {
+        if !self.deferred && !self.stopping() {
             if let Some(path) = self.queued_recording.take() {
                 self.sink.start_recording(path);
                 self.reconcile();
@@ -790,29 +841,6 @@ fn total_ram_bytes() -> Option<u64> {
     Some(kb * 1024)
 }
 
-/// Writes under a temporary name, so a half-written clip never appears as a playable file. It's on
-/// the disk before it gets its real name, or a power cut could leave that name on an empty file.
-fn write_file(path: &Path, clip: &Clip) -> Result<u64, String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let part = path.with_extension("part");
-    // A concurrent save of the same name owns its own temporary file. Never
-    // truncate or remove that file when acquiring the name fails.
-    let file = std::fs::File::create_new(&part).map_err(|e| e.to_string())?;
-    let write = || -> std::io::Result<u64> {
-        let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
-        let bytes = clip.write_to(&mut writer)?;
-        writer.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        std::fs::rename(&part, path)?;
-        Ok(bytes)
-    };
-    write().map_err(|e| {
-        let _ = std::fs::remove_file(&part);
-        e.to_string()
-    })
-}
-
 /// Runs until stdin closes (the host went away) or a shutdown command, then finishes any
 /// recording so the file ends cleanly.
 pub fn run(backend: Arc<dyn Backend>, input: impl BufRead + Send + 'static, mut output: impl Write + Send + 'static) -> i32 {
@@ -850,52 +878,7 @@ pub fn run(backend: Arc<dyn Backend>, input: impl BufRead + Send + 'static, mut 
     });
 
     log!("engine started, version {}", env!("CARGO_PKG_VERSION"));
-    let settings = Settings::default();
-    let sink = Sink::new(settings.replay, settings.replay_seconds);
-    let ram_limit = total_ram_bytes().map(|ram| {
-        let limit = replay_limit(ram);
-        log!("replay buffer limited to {} MB", limit / 1_000_000);
-        limit.min(usize::MAX as u64) as usize
-    });
-    sink.set_memory_limit(ram_limit);
-    let mut engine = Engine {
-        sinks: Sinks::new(vec![sink.clone()]),
-        extras: Vec::new(),
-        monitors: Vec::new(),
-        ram_limit,
-        sink,
-        backend,
-        requested: settings.clone(),
-        game: None,
-        deferred: false,
-        queued_recording: None,
-        bitrate: Arc::new(AtomicU32::new(settings.bitrate_mbps)),
-        clock: Clock::new(),
-        events: events.clone(),
-        saves: Vec::new(),
-        video: None,
-        audio: None,
-        stats: Arc::default(),
-        audio_shared: Arc::new(AudioShared {
-            system_volume: AtomicU32::new(settings.system_volume),
-            mic_volume: AtomicU32::new(settings.mic_volume),
-            mic_delay_ms: AtomicU32::new(settings.mic_delay_ms),
-            system: Mutex::new(None),
-            mic: Mutex::new(None),
-            ..Default::default()
-        }),
-        restarts: Arc::default(),
-        configured: false,
-        games: Tracker::default(),
-        settings,
-        last_bytes: 0,
-        last_frames: 0,
-        last_sample: Instant::now(),
-        rate_fps: 0.0,
-        rate_kbps: 0,
-        quality: Meter::new(Instant::now(), QualityCounts::default()),
-        reported: Vec::new(),
-    };
+    let mut engine = Engine::new(backend, events.clone());
 
     let mut next_status = Instant::now();
     loop {
@@ -996,6 +979,34 @@ mod tests {
 
     fn target(sink: &Arc<Sink>, tag: Option<&str>) -> Target {
         Target { label: tag.unwrap_or("Monitor 1").into(), sink: sink.clone(), tag: tag.map(str::to_owned), end: sink.clip_end() }
+    }
+
+    #[test]
+    fn a_retiring_worker_cannot_take_the_next_recordings_keyframe_request() {
+        let (events, _rx) = channel();
+        let mut engine = Engine::new(Arc::new(crate::fake::Fake::default()), events);
+        engine.settings.replay = false;
+        let (release, wait) = channel();
+        let mut worker = Worker {
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: thread::spawn(move || { let _ = wait.recv(); }),
+            stopping: None,
+        };
+        worker.request_stop();
+        engine.video = Some(worker);
+        engine.start_recording();
+        engine.poll();
+        assert!(engine.queued_recording.is_some());
+        assert!(!engine.sink.take_keyframe_request());
+        assert!(!engine.sink.is_recording());
+        // The old worker exits. Only now may a successor see the request.
+        release.send(()).unwrap();
+        engine.stop_video();
+        engine.poll();
+        assert!(engine.queued_recording.is_none());
+        assert!(engine.sink.is_recording());
+        assert!(engine.sink.take_keyframe_request());
+        engine.stop_recording();
     }
 
     #[test]

@@ -69,7 +69,7 @@ fn replay() {
 
         let saved = ring.freeze_until(window, end).unwrap();
         assert_eq!(saved.iter().count(), full);
-        drop(saved);
+
         measure("freeze 30s", || black_box(&ring).freeze_until(30, black_box(end)));
         measure("freeze full", || black_box(&ring).freeze_until(window, black_box(end)));
         measure("freeze full + walk", || {
@@ -77,15 +77,22 @@ fn replay() {
             clip.iter().map(|p| p.pts).sum::<i64>()
         });
 
+        // Include the first write while a save still owns the oldest and newest blocks.
+        let append = Instant::now();
+        feed(&mut ring, &tracks, frames, &mut audio);
+        println!("first ingest during save         {:12.1} ns", append.elapsed().as_secs_f64() * 1e9);
+        assert_eq!(saved.iter().count(), full);
+        drop(saved);
+
         ring.cut_to(end - 6_000_000);
-        assert!((6.1..6.2).contains(&ring.clip_seconds(window)));
+        assert!((ring.clip_seconds(window) - 6.2).abs() < 1e-6);
         measure("status 6s after cut", || black_box(&ring).clip_seconds(black_box(window)));
         measure("snapshot 6s after cut", || black_box(&ring).snapshot_until(window, black_box(end)));
         ring.cut();
         assert_eq!(ring.clip_seconds(window), 0.0);
         measure("status immediately after cut", || black_box(&ring).clip_seconds(black_box(window)));
 
-        let mut frame = frames;
+        let mut frame = frames + 1;
         // The engine polls every 500 ms. Include packet allocation and expiry between
         // polls and advance the cut once a minute so it stays in the buffer.
         let mut polls = 0;
@@ -102,12 +109,24 @@ fn replay() {
         });
 
         // Per video tick, including its share of audio.
-        for (label, cap) in [("time eviction", None), ("cap below one GOP", Some(32))] {
-            ring.set_max_bytes(cap);
-            measure(label, || {
-                feed(&mut ring, &tracks, frame, &mut audio);
-                frame += 1;
-            });
-        }
+        let mut tick = |ring: &mut Ring| {
+            feed(ring, &tracks, frame, &mut audio);
+            frame += 1;
+        };
+        measure("time eviction", || tick(&mut ring));
+
+        // Shrink with a full save in flight. Don't include the mux or last
+        // reference drop in the time that holds up capture.
+        ring.restore_cut(None, ring.cut_us().unwrap());
+        let held = ring.freeze_until(window, ring.newest_video_us()).unwrap();
+        let count = held.iter().count();
+        let shrink = Instant::now();
+        ring.set_length(5);
+        println!("shrink during save               {:12.1} ns", shrink.elapsed().as_secs_f64() * 1e9);
+        assert_eq!(held.iter().count(), count);
+        drop(held);
+
+        ring.set_max_bytes(Some(32));
+        measure("cap below one GOP", || tick(&mut ring));
     }
 }

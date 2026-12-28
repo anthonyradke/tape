@@ -159,6 +159,20 @@ impl Shares {
     }
 }
 
+// A cancelled child can be killed midway through conversion or faststart. The
+// parent owns the directory so all of that job's unfinished files go away together.
+const JOB_PREFIX: &str = ".tape-share-";
+const JOB_CHARS: usize = 12;
+
+fn copy_workspace(dir: &Path) -> std::io::Result<tempfile::TempDir> {
+    std::fs::create_dir_all(dir)?;
+    tempfile::Builder::new().prefix(JOB_PREFIX).rand_bytes(JOB_CHARS).tempdir_in(dir)
+}
+
+pub(crate) fn is_copy_workspace(name: &str) -> bool {
+    name.strip_prefix(JOB_PREFIX).is_some_and(|s| s.len() == JOB_CHARS && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 /// Where the smaller copies are made. Each is deleted once its share ends.
 pub(crate) fn copies_folder(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_cache_dir().map_err(|e| e.to_string())?.join("share"))
@@ -522,9 +536,8 @@ async fn share(app: &AppHandle, path: &str, range: Option<(f64, f64)>, cancel: &
         return Err(CANCELLED.into());
     }
     set_job(app, job(path, "converting", 0.0));
-    let dir = copies_folder(app)?;
-    let _ = std::fs::create_dir_all(&dir);
-    let copy = dir.join(format!("{key}.mp4"));
+    let workspace = copy_workspace(&copies_folder(app)?).map_err(|e| format!("Couldn't prepare the share copy: {e}"))?;
+    let copy = workspace.path().join("clip.mp4");
     let converted = {
         let (app, input, copy) = (app.clone(), input.clone(), copy.clone());
         tauri::async_runtime::spawn_blocking(move || convert(&app, &input, &copy, range)).await.map_err(|e| e.to_string())?
@@ -560,7 +573,7 @@ async fn share(app: &AppHandle, path: &str, range: Option<(f64, f64)>, cancel: &
         Ok(start["url"].as_str().unwrap_or_default().to_string())
     }
     .await;
-    let _ = std::fs::remove_file(&copy);
+    drop(workspace);
     let _ = fetch_usage(app, &server).await;
     result
 }
@@ -823,6 +836,20 @@ mod tests {
 
     fn run<T>(work: impl Future<Output = T>) -> T {
         tauri::async_runtime::block_on(work)
+    }
+
+    #[test]
+    fn cancelling_a_copy_removes_all_its_staging_files() {
+        let root = tempfile::tempdir().unwrap();
+        let job = copy_workspace(root.path()).unwrap();
+        let path = job.path().to_owned();
+        assert!(is_copy_workspace(path.file_name().unwrap().to_str().unwrap()));
+        std::fs::write(path.join("partial.mp4"), b"video").unwrap();
+        std::fs::write(path.join(".tape-abc.faststart.tmp"), b"index").unwrap();
+        let other = copy_workspace(root.path()).unwrap();
+        drop(job);
+        assert!(!path.exists());
+        assert!(other.path().is_dir());
     }
 
     #[test]

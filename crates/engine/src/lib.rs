@@ -72,7 +72,7 @@ pub fn share_copy(input: &std::path::Path, output: &std::path::Path, range: Opti
         let _ = out.flush();
     };
     let mut progress = |p: f64| emit(serde_json::json!({ "progress": p }));
-    match copy_for_sharing(input, output, range, &mut progress) {
+    match publish_share(output, |work| copy_for_sharing(input, work, range, &mut progress)) {
         Ok((width, height, seconds, path)) => {
             log::line(&format!("share copy of {} done by {path}: {width}x{height}, {seconds:.1} s", input.display()));
             emit(serde_json::json!({ "done": { "width": width, "height": height, "seconds": seconds } }));
@@ -115,6 +115,20 @@ fn run_load(seconds: f64, loops: Option<u32>, _engine_pid: Option<u32>) -> Resul
     Ok(fake::gpu_load(seconds, loops))
 }
 
+// The converter can delete and recreate its scratch file on a codec retry. Never give
+// it the requested destination, which could be the source or an existing recording.
+fn publish_share<T>(output: &std::path::Path, encode: impl FnOnce(&std::path::Path) -> Result<T, String>) -> Result<T, String> {
+    if output.try_exists().map_err(|e| e.to_string())? {
+        return Err("A file already exists at the share destination.".into());
+    }
+    let dir = output.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let work = tempfile::Builder::new().prefix(".tape-").suffix(".mp4")
+        .make_in(dir, |p| std::fs::File::create_new(p)).map_err(|e| e.to_string())?.into_temp_path();
+    let result = encode(&work)?;
+    work.persist_noclobber(output).map_err(|e| e.error.to_string())?;
+    Ok(result)
+}
+
 type Range = Option<(f64, f64)>;
 
 #[cfg(windows)]
@@ -129,4 +143,49 @@ fn copy_for_sharing(input: &std::path::Path, output: &std::path::Path, range: Ra
 #[cfg(not(windows))]
 fn copy_for_sharing(input: &std::path::Path, output: &std::path::Path, range: Range, progress: &mut dyn FnMut(f64)) -> Result<(u32, u32, f64, &'static str), String> {
     fake::share_copy(input, output, range, progress)
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::publish_share;
+    use std::fs;
+
+    #[test]
+    fn sharing_never_overwrites_an_existing_or_concurrent_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("clip.mp4");
+        fs::write(&output, b"original").unwrap();
+        assert!(publish_share::<()>(&output, |_| panic!("must not start")).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"original");
+        fs::remove_file(&output).unwrap();
+
+        let copy = publish_share(&output, |work| {
+            assert_ne!(work, output);
+            fs::write(work, b"converted").unwrap();
+            fs::write(&output, b"other save").unwrap();
+            Ok(())
+        });
+        assert!(copy.is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"other save");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_failed_conversion_leaves_no_output_and_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("clip.mp4");
+        let failed = publish_share::<()>(&output, |work| {
+            fs::write(work, b"partial").unwrap();
+            Err("conversion interrupted".into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        publish_share(&output, |work| {
+            fs::write(work, b"finished").unwrap();
+            assert!(!output.exists());
+            Ok(())
+        }).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"finished");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }

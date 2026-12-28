@@ -42,6 +42,62 @@ pub fn show_window(app: &AppHandle) {
         .build();
 }
 
+struct CopyArgs<'a> {
+    input: &'a Path,
+    output: &'a Path,
+    log: Option<&'a Path>,
+    range: Option<(f64, f64)>,
+}
+
+/// A malformed selection must never silently turn into a whole-file copy.
+fn copy_args(args: &[String]) -> Option<CopyArgs<'_>> {
+    let [input, output, rest @ ..] = args else { return None };
+    if input.starts_with("--") || output.starts_with("--") {
+        return None;
+    }
+    let (input, output) = (Path::new(input), Path::new(output));
+    let (log, options) = match rest {
+        [path, more @ ..] if !path.starts_with("--") => {
+            let path = Path::new(path);
+            if commands::is_mp4(path) || library::same_path(path, input) || library::same_path(path, output) {
+                return None;
+            }
+            (Some(path), more)
+        }
+        _ => (None, rest),
+    };
+    let range = match options {
+        [] => None,
+        [flag, a, b] if flag == "--range" => {
+            let (from, to) = (a.parse::<f64>().ok()?, b.parse::<f64>().ok()?);
+            if !from.is_finite() || !to.is_finite() || from < 0.0 || to <= from {
+                return None;
+            }
+            Some((from, to))
+        }
+        _ => return None,
+    };
+    Some(CopyArgs { input, output, log, range })
+}
+
+#[test]
+fn share_copy_only_accepts_complete_ranges_and_a_separate_log() {
+    let options = |tail: &[&str]| {
+        let args: Vec<String> = ["clip.mp4", "out.mp4"].into_iter().chain(tail.iter().copied()).map(String::from).collect();
+        copy_args(&args).map(|a| (a.log.map(Path::to_path_buf), a.range))
+    };
+    assert_eq!(options(&[]), Some((None, None)));
+    assert_eq!(options(&["copy.log"]), Some((Some("copy.log".into()), None)));
+    assert_eq!(options(&["--range", "0", "3.25"]), Some((None, Some((0.0, 3.25)))));
+    assert_eq!(options(&["copy.log", "--range", "1", "2"]), Some((Some("copy.log".into()), Some((1.0, 2.0)))));
+    for bad in [
+        "--range", "--range 1", "--range 1 nope", "--range NaN 3", "--range 0 inf", "--range -1 2",
+        "--range 1 1", "--range 2 1", "--range 0 1 extra", "--range=1", "copy.log --range 2", "clip.mp4",
+    ] {
+        assert!(options(&bad.split_whitespace().collect::<Vec<_>>()).is_none(), "{bad}");
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -63,15 +119,11 @@ fn main() {
             std::process::exit(tape_engine::gpu_load(seconds, number("--loops"), number("--pid")));
         }
         Some("--share-copy") => {
-            let (Some(input), Some(output)) = (args.get(2), args.get(3)) else { std::process::exit(2) };
-            if let Some(log) = args.get(4).filter(|a| *a != "--range") {
-                tape_engine::log::init(Path::new(log));
+            let Some(copy) = copy_args(&args[2..]) else { std::process::exit(2) };
+            if let Some(path) = copy.log {
+                tape_engine::log::init(path);
             }
-            // `--range <start> <end>` in seconds shares only that part.
-            let at = args.iter().position(|a| a == "--range");
-            let number = |i: usize| args.get(i).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite());
-            let range = at.and_then(|i| Some((number(i + 1)?, number(i + 2)?)));
-            std::process::exit(tape_engine::share_copy(Path::new(input), Path::new(output), range));
+            std::process::exit(tape_engine::share_copy(copy.input, copy.output, copy.range));
         }
         _ => {}
     }

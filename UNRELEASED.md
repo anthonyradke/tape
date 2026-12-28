@@ -6,6 +6,7 @@
 - Large libraries open and filter faster. The gallery checks for unfinished recordings in the background and loads thumbnails near the visible rows. Fixed black thumbnails after seeking.
 - Stars stay in sync between the main window and the overlay. If you edit the library in one window during playback in the other, the gallery refreshes when you close the player.
 - Changing capture settings no longer scans the library. Switching folders clears the previous gallery immediately.
+- The standalone share converter rejects incomplete ranges and refuses to overwrite existing files.
 - Simultaneous saves keep both files under separate names. Interrupted trims and conversions no longer block a retry.
 - Saving from several monitors keeps the same moment on each, even when the first file takes a long time to write.
 - Recording keeps the last bit of delayed audio. An immediate restart picks up pending video and audio settings.

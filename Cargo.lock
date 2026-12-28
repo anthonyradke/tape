@@ -3813,6 +3813,7 @@ dependencies = [
  "tauri-plugin-global-shortcut",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
  "windows 0.61.3",
 ]
@@ -3836,6 +3837,7 @@ dependencies = [
  "nvenc",
  "serde_json",
  "tape-core",
+ "tempfile",
  "windows 0.61.3",
  "windows-core 0.61.2",
 ]

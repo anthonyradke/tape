@@ -237,6 +237,22 @@ fn is_share_copy(name: &str) -> bool {
     name.ends_with(".mp4") || name.ends_with(".faststart.tmp")
 }
 
+fn clear_old_copies(dir: &Path, age: Duration) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !crate::share::is_copy_workspace(&entry.file_name().to_string_lossy()) {
+            // Older builds wrote the copy directly in the cache folder.
+            remove_leftover(&entry, is_share_copy, age);
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() && meta.modified().is_ok_and(|t| t.elapsed().is_ok_and(|e| e >= age)) {
+            // After a crash, remove only known files. Never follow a link or recurse.
+            remove_leftovers(&entry.path(), is_share_copy, age);
+            let _ = std::fs::remove_dir(entry.path());
+        }
+    }
+}
+
 /// Deletes the files directly in `dir` whose name is `ours` and which nothing has written to for `age`.
 fn remove_leftovers(dir: &Path, ours: fn(&str) -> bool, age: Duration) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -260,7 +276,7 @@ fn remove_leftover(entry: &std::fs::DirEntry, ours: fn(&str) -> bool, age: Durat
 /// folder can't be reached (a drive that isn't plugged in), where everything would look gone.
 pub fn prune(app: &AppHandle) {
     if let Ok(copies) = crate::share::copies_folder(app) {
-        remove_leftovers(&copies, is_share_copy, LEFTOVER_AGE);
+        clear_old_copies(&copies, LEFTOVER_AGE);
     }
     let shared = app.state::<Shared>();
     let folder = shared.folder();
@@ -356,6 +372,25 @@ mod tests {
     fn slashes_and_letters_outside_ascii_do_not_make_another_file() {
         assert!(same_path(Path::new(r"C:\Vidéos\Tape\ΑΣ\a.mp4"), Path::new("c:/VIDÉOS/tape/ας/a.mp4")));
         assert!(!same_path(Path::new(r"C:\Tape\a.mp4"), Path::new(r"D:\Tape\a.mp4")));
+    }
+
+    #[test]
+    fn crashed_share_cleanup_only_visits_its_own_workspaces() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let work = dir.join(".tape-share-012345abcdef");
+        let other = dir.join("something-else");
+        for path in [&work, &other] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("copy.mp4"), b"partial").unwrap();
+        }
+        std::fs::write(dir.join("legacy.mp4"), b"old").unwrap();
+        clear_old_copies(dir, LEFTOVER_AGE);
+        assert!(work.join("copy.mp4").exists());
+        clear_old_copies(dir, Duration::ZERO);
+        assert!(!work.exists());
+        assert!(!dir.join("legacy.mp4").exists());
+        assert!(other.join("copy.mp4").exists());
     }
 
     #[test]

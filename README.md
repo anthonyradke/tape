@@ -166,6 +166,10 @@ scripts/release.sh X.Y.Z                          # tags a release from UNRELEAS
 `build-windows.sh` signs for updates, so it needs a key in `~/.tauri`. On Windows, `cargo build --release -p tape`
 builds the app without one.
 
+Before running `scripts/release.sh`, sign in with `gh auth login` and wait for the push checks on
+`main` to pass. The script verifies that the local commit matches `origin/main` and passed CI before
+it changes any version files.
+
 ### Testing
 
 | What | How it's tested |

@@ -33,7 +33,7 @@ jobs:
       - name: Install ffmpeg
         run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg
       - name: Test
-        run: cargo test -p tape-core -p tape-engine -p nvenc
+        run: cargo test --locked -p tape-core -p tape-engine -p nvenc
       - name: Make a clip for the shared-link conversion
         # 1440p at 120 fps, so the Windows job has to scale it and drop frames.
         run: |
@@ -81,10 +81,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Unit tests
-        run: cargo test -p tape-core -p tape-engine --lib
+        run: cargo test --locked -p tape-core -p tape-engine --lib
 
       - name: Build
-        run: cargo build --release -p tape
+        run: cargo build --locked --release -p tape
 
       - name: Check that the D-Bus audit exception cannot affect the Windows build
         shell: pwsh
@@ -96,7 +96,7 @@ jobs:
       # The app's own unit tests (updater, share links, paths, cues), in the release profile so they
       # reuse the build above.
       - name: App tests
-        run: cargo test --release -p tape
+        run: cargo test --locked --release -p tape
 
       - name: Self-test
         shell: pwsh

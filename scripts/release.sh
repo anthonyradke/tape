@@ -26,18 +26,21 @@ start=$(git rev-parse HEAD)
 git fetch -q origin main
 [ "$start" = "$(git rev-parse origin/main)" ] || fail "main isn't the same as origin/main: pull or push first"
 git rev-parse -q --verify "refs/tags/v$v" >/dev/null && fail "v$v already exists"
-[ -z "$(git ls-remote --tags origin "refs/tags/v$v")" ] || fail "v$v already exists on GitHub"
+remote_tag=$(git ls-remote --tags origin "refs/tags/v$v") || fail "could not check remote tags"
+[ -z "$remote_tag" ] || fail "v$v already exists on GitHub"
 printf '%s\n' "$notes" | grep -iq 'co-authored-by' && fail "UNRELEASED.md has a co-author line"
 
-cargo test -q -p tape-core -p tape-engine -p nvenc || fail "tests failed, nothing was changed"
-# CI tests on Windows and only publishes when that passes, so catch what would stop it here, before
-# a tag exists: a commit that already failed on GitHub, or code that doesn't compile for Windows.
-[ "$(gh run list --workflow ci.yml --commit "$(git rev-parse HEAD)" --json conclusion -q '.[0].conclusion' 2>/dev/null)" != failure ] ||
-  fail "CI failed on this commit on GitHub; fix it first"
+# A tag can overtake a running check. Require a passing push on this exact main commit.
+ci=$(gh run list --workflow ci.yml --branch main --event push --commit "$start" --limit 1 \
+    --json status,conclusion --jq '.[0] | if .status == "completed" then .conclusion else .status // "missing" end') ||
+    fail "could not verify CI on GitHub, check your gh login and connection"
+[ "$ci" = success ] || fail "CI for $start is ${ci:-missing}. Wait for a successful main run before releasing."
+
+cargo test -q --locked -p tape-core -p tape-engine -p nvenc || fail "tests failed, nothing was changed"
 # On Windows that's a plain check; elsewhere cargo-xwin cross-checks with Microsoft's libraries.
 case "$(uname -s)" in
-MINGW* | MSYS* | CYGWIN*) windows_check() { cargo check -q --target x86_64-pc-windows-msvc --workspace --all-targets; } ;;
-*) windows_check() { XWIN_ACCEPT_LICENSE=1 cargo xwin check -q --target x86_64-pc-windows-msvc --workspace --all-targets; } ;;
+MINGW* | MSYS* | CYGWIN*) windows_check() { cargo check -q --locked --target x86_64-pc-windows-msvc --workspace --all-targets; } ;;
+*) windows_check() { XWIN_ACCEPT_LICENSE=1 cargo xwin check -q --locked --target x86_64-pc-windows-msvc --workspace --all-targets; } ;;
 esac
 windows_check || fail "tape doesn't build for Windows, nothing was changed"
 

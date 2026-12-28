@@ -370,7 +370,6 @@ function render() {
     recent = { folder: view.folder, games: [], clips: null };
     renderClips();
     loadRecent();
-    if (document.body.dataset.tab === "gallery") Gallery.load();
   } else if (!recent.clips?.length) {
     renderClips();
   }
@@ -434,7 +433,9 @@ function renderStatus(s) {
 
 // ---------- tabs ----------
 
+let navigation = 0;
 function showTab(name) {
+  navigation++;
   Gallery.sleep(name !== "gallery");
   Gallery.stop();
   document.body.dataset.tab = name;
@@ -452,8 +453,12 @@ document.addEventListener("click", async (e) => {
   const { act, seg: segKey, toggle: toggleKey, hotkey, open, tabName } = target.dataset;
   if (tabName) return showTab(tabName);
   if (open) {
-    await showTab("gallery");
-    return Gallery.play(open);
+    const folder = view.folder;
+    const ready = showTab("gallery");
+    const at = navigation;
+    await ready;
+    if (navigation === at && document.body.dataset.tab === "gallery" && folder === view.folder && !Gallery.isOpen()) Gallery.play(open);
+    return;
   }
   if (segKey) return save((s) => (s[segKey] = target.dataset.value));
   if (hotkey) return listenForKey(target, hotkey);
@@ -616,10 +621,7 @@ listen("update", (e) => {
   renderUpdate();
 });
 listen("changed", refresh);
-listen("library-changed", () => {
-  loadRecent();
-  if (document.body.dataset.tab === "gallery" && !Gallery.isOpen()) Gallery.load();
-});
+listen("library-changed", loadRecent);
 listen("saved", (e) => {
   toast(`Saved ${e.payload.split(/[\\/]/).pop()}`);
   loadRecent();

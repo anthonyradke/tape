@@ -17,12 +17,12 @@ function git(...args) {
   return execFileSync("git", args, { cwd: root, encoding: "utf8" });
 }
 
-function assets(ref) {
+function assets(ref, page = "index.html") {
   const sha = ref && git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").trim();
   const read = (file) => sha ? git("show", sha + ":" + file) : fs.readFileSync(path.join(root, file), "utf8");
   const files = new Map([["mock.js", read("scripts/ui-mock.js")]]);
-  const html = read("app/ui/index.html").replace('<script src="shared.js">', '<script src="mock.js"></script><script src="shared.js">');
-  files.set("index.html", html);
+  const html = read("app/ui/" + page).replace('<script src="shared.js">', '<script src="mock.js"></script><script src="shared.js">');
+  files.set(page, html);
   for (const [, name] of html.matchAll(/(?:src|href)="([\w.-]+\.(?:css|js))"/g)) {
     if (!files.has(name)) files.set(name, read("app/ui/" + name));
   }
@@ -35,17 +35,21 @@ function median(values) {
   return (sorted[i] + sorted[sorted.length - 1 - i]) / 2;
 }
 
+async function routeAssets(page, files) {
+  await page.route("**/*", (route) => {
+    const file = new URL(route.request().url()).pathname.slice(1);
+    if (!files.has(file)) return route.abort();
+    const type = file.endsWith(".css") ? "text/css" : file.endsWith(".js") ? "text/javascript" : "text/html";
+    return route.fulfill({ body: files.get(file), contentType: type + "; charset=utf-8" });
+  });
+}
+
 async function measure(browser, { files }) {
   const page = await browser.newPage({ viewport: { width: 1040, height: 720 } });
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   try {
-    await page.route("**/*", (route) => {
-      const file = new URL(route.request().url()).pathname.slice(1);
-      if (!files.has(file)) return route.abort();
-      const type = file.endsWith(".css") ? "text/css" : file.endsWith(".js") ? "text/javascript" : "text/html";
-      return route.fulfill({ body: files.get(file), contentType: type + "; charset=utf-8" });
-    });
+    await routeAssets(page, files);
     await page.addInitScript((n) => {
       const library = Array.from({ length: n }, (_, i) => ({
         name: `Game ${i % 17} - ${i}${i % 3 ? ".DVR" : ""}.mp4`,
@@ -123,7 +127,9 @@ async function main() {
   }
 }
 
-main().catch((error) => {
+module.exports = { assets, chromium, routeAssets };
+
+if (require.main === module) main().catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });

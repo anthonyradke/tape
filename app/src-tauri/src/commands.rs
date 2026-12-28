@@ -217,13 +217,16 @@ pub fn view(app: AppHandle) -> View {
 pub fn save_settings(app: AppHandle, settings: Settings) -> View {
     let shared = app.state::<Shared>();
     let settings = settings.normalized();
-    let keys_changed = shared.settings.lock().unwrap().hotkeys != settings.hotkeys;
-    let folder_changed = shared.settings.lock().unwrap().folder != settings.folder;
-    let server_changed = {
-        let old = shared.settings.lock().unwrap();
-        old.share_server != settings.share_server || old.share_key != settings.share_key
+    let (keys_changed, folder_changed) = {
+        // Read credentials and their usage generation under the same lock as server().
+        let mut old = shared.settings.lock().unwrap();
+        let changes = (old.hotkeys != settings.hotkeys, old.folder != settings.folder);
+        if old.share_server != settings.share_server || old.share_key != settings.share_key {
+            crate::share::forget(&app);
+        }
+        *old = settings.clone();
+        changes
     };
-    *shared.settings.lock().unwrap() = settings.clone();
     shared.persist();
     state::send(&app, &state::for_engine(&settings));
     if keys_changed {
@@ -231,9 +234,6 @@ pub fn save_settings(app: AppHandle, settings: Settings) -> View {
     }
     if folder_changed {
         allow_media(&app);
-    }
-    if server_changed {
-        crate::share::forget(&app);
     }
     let _ = app.emit("changed", ());
     tray::refresh(&app);

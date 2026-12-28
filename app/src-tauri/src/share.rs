@@ -3,7 +3,7 @@
 //! server's storage numbers, which the UI shows against the free allowance. The server is
 //! `share/worker.js`.
 //!
-//! A link's `source` is the clip's key, or for part of a clip the key, "@" and the range in
+//! A link's `source` is the clip's key, or for part of a clip the key, "@v2-" and the range in
 //! milliseconds, so sharing the same part again reuses its link and a different part gets its own.
 
 use std::collections::HashMap;
@@ -119,10 +119,32 @@ pub struct Job {
     pub error: Option<String>,
 }
 
+/// Usage belongs to one set of credentials. An HTTP response may arrive after
+/// a switch, even after the user has switched back to the original server.
+#[derive(Default)]
+struct UsageCache {
+    generation: u64,
+    known: Option<Usage>,
+}
+
+impl UsageCache {
+    fn forget(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.known = None;
+    }
+
+    fn current(&mut self, generation: u64) -> Result<&mut Option<Usage>, String> {
+        if self.generation != generation {
+            return Err("Sharing settings changed. Try again.".into());
+        }
+        Ok(&mut self.known)
+    }
+}
+
 #[derive(Default)]
 pub struct Shares {
     jobs: Mutex<HashMap<String, Job>>,
-    usage: Mutex<Option<Usage>>,
+    usage: Mutex<UsageCache>,
     cancel: Mutex<Option<Arc<Cancel>>>,
     child: Mutex<Option<Child>>,
     /// Clip keys that changed since a link was made (a rename), old to new. The server keeps the
@@ -142,15 +164,17 @@ pub(crate) fn copies_folder(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_cache_dir().map_err(|e| e.to_string())?.join("share"))
 }
 
-/// The clip key a link's source names, and the range after it, if any ("@1000-5000").
+/// The clip key a link's source names, and the range after it, if any ("@v2-1000-5000" or legacy "@1000-5000").
 fn split_source(source: &str) -> (&str, &str) {
     source.find('@').map_or((source, ""), |at| source.split_at(at))
 }
 
 /// The source for a share of `key`, of all of it or of a range in seconds.
+/// A new selection must never reuse a legacy link that could include a
+/// thumbnail from outside the selected range. Keep legacy links manageable.
 fn source_for(key: &str, range: Option<(f64, f64)>) -> String {
     match range {
-        Some((start, end)) => format!("{key}@{}-{}", (start * 1000.0).round() as u64, (end * 1000.0).round() as u64),
+        Some((start, end)) => format!("{key}@v2-{}-{}", (start * 1000.0).round() as u64, (end * 1000.0).round() as u64),
         None => key.to_string(),
     }
 }
@@ -216,23 +240,20 @@ pub fn moved(app: &AppHandle, old: &str, new: &str) {
         moved.value.insert(old.to_string(), new.to_string());
         moved.save();
     }
-    let usage = {
-        let mut usage = shares.usage.lock().unwrap();
-        let Some(usage) = usage.as_mut() else { return };
-        let mut changed = false;
-        for link in usage.clips.iter_mut().filter(|l| split_source(&l.source).0 == old) {
-            link.source = format!("{new}{}", split_source(&link.source).1);
-            changed = true;
-        }
-        if !changed {
-            return;
-        }
-        usage.clone()
-    };
-    let _ = app.emit("share-usage", &usage);
+    let mut cache = shares.usage.lock().unwrap();
+    let Some(usage) = cache.known.as_mut() else { return };
+    let mut changed = false;
+    for link in usage.clips.iter_mut().filter(|l| split_source(&l.source).0 == old) {
+        link.source = format!("{new}{}", split_source(&link.source).1);
+        changed = true;
+    }
+    if changed {
+        let _ = app.emit("share-usage", &*usage);
+    }
 }
 
 struct Server {
+    generation: u64,
     url: String,
     key: String,
 }
@@ -244,14 +265,16 @@ fn set_up(app: &AppHandle) -> bool {
 }
 
 fn server(app: &AppHandle) -> Result<Server, String> {
-    let settings = app.state::<Shared>().settings.lock().unwrap().clone();
+    let shared = app.state::<Shared>();
+    let settings = shared.settings.lock().unwrap();
     if settings.share_server.is_empty() || settings.share_key.is_empty() {
         return Err("Sharing isn't set up yet. Add the share server and upload key in Settings.".into());
     }
     if !private_address(&settings.share_server) {
         return Err("The share server has to be an https:// address, so the upload key isn't sent in the open.".into());
     }
-    Ok(Server { url: settings.share_server, key: settings.share_key })
+    let generation = app.state::<Shares>().usage.lock().unwrap().generation;
+    Ok(Server { generation, url: settings.share_server.clone(), key: settings.share_key.clone() })
 }
 
 /// Every request carries the upload key, so plain HTTP is only for a server on this PC (testing
@@ -340,18 +363,23 @@ fn plain(error: &reqwest::Error) -> String {
     source.to_string()
 }
 
-async fn fetch_usage(app: &AppHandle) -> Result<Usage, String> {
-    let server = server(app)?;
-    let value = call(&server, reqwest::Method::GET, "/api/usage", None, Duration::from_secs(20)).await?;
+fn cached_usage(app: &AppHandle, server: &Server) -> Result<Option<Usage>, String> {
+    Ok(app.state::<Shares>().usage.lock().unwrap().current(server.generation)?.clone())
+}
+
+async fn fetch_usage(app: &AppHandle, server: &Server) -> Result<Usage, String> {
+    let value = call(server, reqwest::Method::GET, "/api/usage", None, Duration::from_secs(20)).await?;
     let mut usage: Usage = serde_json::from_value(value).map_err(|e| format!("The share server sent something unexpected: {e}"))?;
     let shares = app.state::<Shares>();
+    let mut cache = shares.usage.lock().unwrap();
+    let known = cache.current(server.generation)?;
     {
         let mut moved = shares.moved.lock().unwrap();
         if follow_moves(&mut usage, &mut moved.value) {
             moved.save();
         }
     }
-    *shares.usage.lock().unwrap() = Some(usage.clone());
+    *known = Some(usage.clone());
     let _ = app.emit("share-usage", &usage);
     Ok(usage)
 }
@@ -472,11 +500,11 @@ async fn share(app: &AppHandle, path: &str, range: Option<(f64, f64)>, cancel: &
     let key = source_for(&commands::clip_key(&input).ok_or("That clip isn't there any more.")?, range);
 
     // Shared before and still live: the same link again, no upload.
-    let known = app.state::<Shares>().usage.lock().unwrap().clone();
+    let known = cached_usage(app, &server)?;
     let cached = known.is_some();
     let mut usage = match known {
         Some(u) => u,
-        None => cancel.until(fetch_usage(app)).await.ok_or(CANCELLED)??,
+        None => cancel.until(fetch_usage(app, &server)).await.ok_or(CANCELLED)??,
     };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     if let Some(link) = usage.clips.iter().find(|l| l.source == key && l.expires > now + 3_600_000) {
@@ -484,7 +512,7 @@ async fn share(app: &AppHandle, path: &str, range: Option<(f64, f64)>, cancel: &
     }
     if cached && usage.used >= usage.cap {
         // Those numbers can be days old, and links expire on their own.
-        usage = cancel.until(fetch_usage(app)).await.ok_or(CANCELLED)??;
+        usage = cancel.until(fetch_usage(app, &server)).await.ok_or(CANCELLED)??;
     }
     if usage.used >= usage.cap {
         return Err("Cloud storage is full. Delete a shared link or wait for one to expire.".into());
@@ -533,7 +561,7 @@ async fn share(app: &AppHandle, path: &str, range: Option<(f64, f64)>, cancel: &
     }
     .await;
     let _ = std::fs::remove_file(&copy);
-    let _ = fetch_usage(app).await;
+    let _ = fetch_usage(app, &server).await;
     result
 }
 
@@ -681,10 +709,11 @@ pub async fn share_usage(app: AppHandle, fresh: bool) -> Result<Option<Usage>, S
     if !set_up(&app) {
         return Ok(None);
     }
-    let known = app.state::<Shares>().usage.lock().unwrap().clone();
+    let server = server(&app)?;
+    let known = cached_usage(&app, &server)?;
     match known {
         Some(u) if !fresh => Ok(Some(u)),
-        _ => fetch_usage(&app).await.map(Some),
+        _ => fetch_usage(&app, &server).await.map(Some),
     }
 }
 
@@ -696,12 +725,12 @@ pub async fn unshare(app: AppHandle, id: String) -> Result<Option<Usage>, String
     }
     let server = server(&app)?;
     call(&server, reqwest::Method::DELETE, &format!("/api/clips/{id}"), None, Duration::from_secs(20)).await?;
-    fetch_usage(&app).await.map(Some)
+    fetch_usage(&app, &server).await.map(Some)
 }
 
 /// Forgets the numbers when the server or key changes, so the next look asks the new one.
 pub fn forget(app: &AppHandle) {
-    *app.state::<Shares>().usage.lock().unwrap() = None;
+    app.state::<Shares>().usage.lock().unwrap().forget();
 }
 
 #[tauri::command]
@@ -789,11 +818,24 @@ mod tests {
                 }
             }
         });
-        (Server { url, key: "k".into() }, count)
+        (Server { generation: 0, url, key: "k".into() }, count)
     }
 
     fn run<T>(work: impl Future<Output = T>) -> T {
         tauri::async_runtime::block_on(work)
+    }
+
+    #[test]
+    fn late_usage_cannot_restore_links_after_a_credentials_change() {
+        let mut cache = UsageCache::default();
+        let old = cache.generation;
+        *cache.current(old).unwrap() = Some(Usage { used: 1, ..Usage::default() });
+        cache.forget();
+        assert!(cache.known.is_none());
+        cache.forget();
+        *cache.current(cache.generation).unwrap() = Some(Usage { used: 2, ..Usage::default() });
+        assert!(cache.current(old).is_err());
+        assert_eq!(cache.known.unwrap().used, 2);
     }
 
     #[test]
@@ -805,6 +847,7 @@ mod tests {
         assert_eq!(preview(&dir, &source_for(key, None)).unwrap(), b"full video frame");
         assert!(preview(&dir, &source_for(key, Some((6.0, 9.0)))).is_none());
         assert!(preview(&dir, &source_for(key, Some((0.0, 0.5)))).is_none());
+        assert!(preview(&dir, &format!("{key}@6000-9000")).is_none());
         assert!(preview(&dir, "missing").is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -881,14 +924,15 @@ mod tests {
     #[test]
     fn part_of_a_clip_is_its_own_link_and_follows_renames() {
         assert_eq!(source_for("abc", None), "abc");
-        assert_eq!(source_for("abc", Some((1.5, 4.25))), "abc@1500-4250");
+        assert_eq!(source_for("abc", Some((1.5, 4.25))), "abc@v2-1500-4250");
         assert_ne!(source_for("abc", Some((1.5, 4.25))), source_for("abc", Some((1.5, 5.0))));
         let link = |source: &str| Link { source: source.into(), ..Link::default() };
-        let mut usage = Usage { clips: vec![link("a"), link("a@0-2000")], ..Usage::default() };
+        let mut usage = Usage { clips: vec![link("a"), link("a@0-2000"), link("a@v2-0-2000")], ..Usage::default() };
         let mut moved: HashMap<String, String> = [("a".to_string(), "b".to_string())].into();
         follow_moves(&mut usage, &mut moved);
         assert_eq!(usage.clips[0].source, "b");
         assert_eq!(usage.clips[1].source, "b@0-2000");
+        assert_eq!(usage.clips[2].source, source_for("b", Some((0.0, 2.0))));
         assert!(moved.contains_key("a"), "still needed");
     }
 

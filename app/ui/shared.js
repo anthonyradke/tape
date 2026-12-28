@@ -238,9 +238,11 @@ function withChanges(settings, changes) {
 }
 
 function adopt(next) {
+  const moved = view && view.folder !== next.folder;
   view = next;
   confirmed = next.settings;
   view.settings = withChanges(confirmed, unsaved); // a change still waiting stays shown
+  if (moved) Gallery.changeFolder();
   Cloud.follow(confirmed);
   render();
 }
@@ -436,7 +438,7 @@ const Cloud = (() => {
 
   // A share of part of a clip is a link of its own, named by the range in milliseconds as the app
   // names it.
-  const source = (clip, range) => (range ? `${clip.key}@${Math.round(range.start * 1000)}-${Math.round(range.end * 1000)}` : clip.key);
+  const source = (clip, range) => (range ? `${clip.key}@v2-${Math.round(range.start * 1000)}-${Math.round(range.end * 1000)}` : clip.key);
 
   // Converts, uploads and copies, or copies the live link it already has. `range` ({start, end} in
   // seconds) shares only that part.
@@ -480,7 +482,9 @@ const Cloud = (() => {
     if (del) {
       del.disabled = true;
       try {
-        set(await invoke("unshare", { id: del.dataset.linkDelete }));
+        const mine = ++asked;
+        const u = await invoke("unshare", { id: del.dataset.linkDelete });
+        if (mine === asked) set(u);
         toast("Link deleted");
       } catch (err) {
         del.disabled = false;
@@ -540,7 +544,7 @@ const Gallery = (() => {
   // an index would end up pointing at a neighbour.
   let currentPath = null;
   let making = false;
-  let asleep = false; // the window is hidden: no thumbnails
+  let asleep = true; // inactive until the Clips tab or pane opens
   const unreadable = new Set(); // no point retrying these until the next run
 
   // Navigation, deletion and playback use exactly the same order as the visible results.
@@ -771,26 +775,57 @@ const Gallery = (() => {
 
   document.addEventListener("visibilitychange", fillThumbs);
 
-  // Saves can arrive together from multiple monitors. Coalesce requests and never replace
-  // a newer result with an older one. All callers wait for the final list.
-  let loading, reload;
-  function load() {
-    reload = true;
-    if (!loading) loading = readClips().finally(() => (loading = null));
-    return loading;
+  // A folder switch must release the old player and tiles immediately. Invalidate
+  // the old scan even if the new folder can't be read, or we switch back again.
+  let loading = null;
+  let dirty = false;
+  function changeFolder() {
+    loading = null;
+    dirty = false;
+    clips = [];
+    byPath.clear();
+    unreadable.clear();
+    box.querySelector(".game-pick").innerHTML = '<option value="">All games (0)</option>';
+    const unfinished = box.querySelector('[data-kind="unfinished"]');
+    if (unfinished) unfinished.hidden = true;
+    resetFilters();
+    stop();
+    if (!asleep) load();
   }
 
-  async function readClips() {
-    while (reload) {
-      reload = false;
+  // Changes in the other window shouldn't interrupt playback. Local edits
+  // explicitly reload when they finish, which also satisfies this request.
+  listen("library-changed", () => {
+    if (asleep) return;
+    if (isOpen()) dirty = true;
+    else load();
+  });
+
+  // Coalesce saves from multiple monitors. All callers wait for the final list.
+  function load() {
+    dirty = false;
+    if (loading) {
+      loading.again = true;
+      return loading.done;
+    }
+    const request = (loading = { again: true });
+    request.done = readClips(request).finally(() => {
+      if (loading === request) loading = null;
+    });
+    return request.done;
+  }
+
+  async function readClips(request) {
+    while (loading === request && request.again) {
+      request.again = false;
       let next;
       try {
         next = await invoke("clips");
       } catch (err) {
-        toast(`Couldn't load clips. ${err}`, true);
+        if (loading === request && !request.again) toast(`Couldn't load clips. ${err}`, true);
         continue;
       }
-      if (reload) continue;
+      if (loading !== request || request.again) continue;
       clips = next;
       byPath = new Map(clips.map((c) => [c.path, c]));
       if (game && !clips.some((c) => c.game === game)) game = "";
@@ -820,7 +855,7 @@ const Gallery = (() => {
         if (clips === source) toast(`Couldn't check recordings. ${err}`, true);
         return;
       }
-      if (clips !== source || reload) return;
+      if (clips !== source || loading?.again) return;
       for (const c of batch) {
         c.unfinished = found.has(c.key);
         if (!c.unfinished) continue;
@@ -867,6 +902,7 @@ const Gallery = (() => {
     closeTrim();
     closeMenu();
     details = null;
+    opening = null;
     currentPath = clip.path;
     const v = video();
     $("player-note").hidden = true;
@@ -960,13 +996,15 @@ const Gallery = (() => {
     closeTrim();
     closeMenu();
     details = null;
+    opening = null;
     currentPath = null;
     player().hidden = true;
     $("player-scrim").hidden = true;
     document.body.classList.remove("playing");
     release();
     playerChanged(false);
-    fillThumbs();
+    if (dirty && !asleep) load();
+    else fillThumbs();
   }
 
   function play(path, time) {
@@ -1011,7 +1049,7 @@ const Gallery = (() => {
 
   listen("clip-star", ({ payload: [path, on] }) => {
     if (asleep) return;
-    if (loading) reload = true;
+    if (loading) loading.again = true;
     setStar(path, on);
   });
 
@@ -1569,5 +1607,5 @@ const Gallery = (() => {
   // While its window is hidden. Loading the list afterwards picks the thumbnails up again.
   const sleep = (on) => (asleep = on);
 
-  return { mount, load, play, stop, sleep, isOpen, escape, makeThumb };
+  return { mount, load, changeFolder, play, stop, sleep, isOpen, escape, makeThumb };
 })();

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
@@ -54,6 +55,12 @@ pub struct ClipFile {
     unfinished: Option<bool>,
 }
 
+#[derive(Default)]
+struct Checks {
+    generation: u64,
+    entries: HashMap<String, Check>,
+}
+
 enum Check {
     Pending(PathBuf),
     Done(bool),
@@ -63,18 +70,25 @@ enum Check {
 /// modification time, so replacing or repairing a recording causes a new check.
 #[derive(Default)]
 pub struct Recordings {
-    entries: Mutex<HashMap<String, Check>>,
+    next_scan: AtomicU64,
+    checks: Mutex<Checks>,
     // Two windows can ask about the same recordings. Only serialize the header reads.
     checking: Mutex<()>,
 }
 
 impl Recordings {
+    /// Number scans before reading the folder. A slow walk in one window must
+    /// never discard the other window's newer pending checks.
+    fn begin(&self) -> u64 {
+        self.next_scan.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// Return just the unfinished keys. Never open a path supplied by the WebView.
     fn check(&self, keys: Vec<String>, probe: impl Fn(&Path) -> std::io::Result<bool>) -> Vec<String> {
         let _reading = self.checking.lock().unwrap();
         let mut unfinished = Vec::new();
         for key in keys {
-            let file = match self.entries.lock().unwrap().get(&key) {
+            let file = match self.checks.lock().unwrap().entries.get(&key) {
                 Some(Check::Pending(path)) => path.clone(),
                 Some(Check::Done(true)) => {
                     unfinished.push(key);
@@ -84,7 +98,7 @@ impl Recordings {
             };
             // Browsing and refreshing the library can continue even if the drive sleeps.
             let Ok(value) = probe(&file) else { continue };
-            if let Some(check) = self.entries.lock().unwrap().get_mut(&key) {
+            if let Some(check) = self.checks.lock().unwrap().entries.get_mut(&key) {
                 *check = Check::Done(value);
                 if value {
                     unfinished.push(key);
@@ -186,24 +200,28 @@ impl Recent {
     fn gallery(
         mut self,
         cache: &Recordings,
+        generation: u64,
         images: &Path,
         starred: impl Fn(&str) -> bool,
     ) -> Vec<ClipFile> {
         self.order(None);
         let mut known = thumbnails(images);
-        let mut previous = cache.entries.lock().unwrap();
-        let mut checked = HashMap::with_capacity(previous.len());
+        let mut previous = cache.checks.lock().unwrap();
+        let publish = generation >= previous.generation;
+        let mut checked = HashMap::with_capacity(if publish { previous.entries.len() } else { 0 });
         let mut clips = Vec::with_capacity(self.clips.len());
         for video in self.clips {
             let key = video.key();
             let (thumb, seconds) = known.remove(&key).unzip();
             let unfinished = if video.kind == "recording" {
-                let check = previous.remove(&key).unwrap_or_else(|| Check::Pending(video.path.clone()));
-                let value = match check {
-                    Check::Done(value) => Some(value),
-                    Check::Pending(_) => None,
+                let value = match previous.entries.get(&key) {
+                    Some(Check::Done(value)) => Some(*value),
+                    _ => None,
                 };
-                checked.insert(key.clone(), check);
+                if publish {
+                    let check = previous.entries.remove(&key).unwrap_or_else(|| Check::Pending(video.path.clone()));
+                    checked.insert(key.clone(), check);
+                }
                 value
             } else {
                 Some(false)
@@ -218,7 +236,9 @@ impl Recent {
                 unfinished,
             });
         }
-        *previous = checked;
+        if publish {
+            *previous = Checks { generation, entries: checked };
+        }
         clips
     }
 }
@@ -241,10 +261,12 @@ pub async fn recent(app: AppHandle) -> Result<Recent, String> {
 pub async fn clips(app: AppHandle) -> Result<Vec<ClipFile>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let shared = app.state::<Shared>();
+        let cache = app.state::<Recordings>();
+        let generation = cache.begin();
         let mut library = scan(&shared.folder());
         library.visible(&shared.status);
         let stars = app.state::<Stars>();
-        library.gallery(&app.state::<Recordings>(), &shared.thumbnails, |s| stars.has(s))
+        library.gallery(&cache, generation, &shared.thumbnails, |s| stars.has(s))
     })
     .await
     .map_err(|e| e.to_string())
@@ -343,7 +365,7 @@ mod tests {
         fs::create_dir(&images).unwrap();
         let cache = Recordings::default();
         let calls = Cell::new(0);
-        let load = |star| scan(&dir.0).gallery(&cache, &images, |_| star);
+        let load = |star| scan(&dir.0).gallery(&cache, cache.begin(), &images, |_| star);
         let probe = |p: &Path| {
             assert_eq!(p, video);
             calls.set(calls.get() + 1);
@@ -384,7 +406,7 @@ mod tests {
         assert_eq!(load(false)[0].unfinished, Some(false));
         fs::remove_file(&video).unwrap();
         assert_eq!(load(false).len(), 1);
-        assert!(cache.entries.lock().unwrap().is_empty());
+        assert!(cache.checks.lock().unwrap().entries.is_empty());
     }
 
     #[test]
@@ -392,7 +414,7 @@ mod tests {
         let dir = Fixture::new("locked");
         dir.video("movie.mp4", 4);
         let cache = Recordings::default();
-        let load = || scan(&dir.0).gallery(&cache, &dir.0, |_| false);
+        let load = || scan(&dir.0).gallery(&cache, cache.begin(), &dir.0, |_| false);
         let keys = vec![load()[0].key.clone()];
         assert!(cache.check(keys.clone(), |_| Err(std::io::ErrorKind::PermissionDenied.into())).is_empty());
         assert_eq!(load()[0].unfinished, None);
@@ -401,14 +423,33 @@ mod tests {
     }
 
     #[test]
+    fn a_late_scan_cannot_discard_a_newer_windows_repair_checks() {
+        let old = Fixture::new("old");
+        old.video("before.mp4", 1);
+        let new = Fixture::new("new");
+        let movie = new.video("after.mp4", 2);
+        let cache = Recordings::default();
+        let slow = cache.begin();
+        let fast = cache.begin();
+        let fresh = scan(&new.0).gallery(&cache, fast, &new.0, |_| false);
+        let late = scan(&old.0).gallery(&cache, slow, &old.0, |_| false);
+        let keys = vec![late[0].key.clone(), fresh[0].key.clone()];
+        assert_eq!(cache.check(keys, |path| {
+            assert_eq!(path, movie);
+            Ok(true)
+        }), [fresh[0].key.clone()]);
+        assert_eq!(scan(&new.0).gallery(&cache, cache.begin(), &new.0, |_| false)[0].unfinished, Some(true));
+    }
+
+    #[test]
     fn a_late_header_read_cannot_mark_a_replacement_as_unfinished() {
         let dir = Fixture::new("late");
         let file = dir.video("movie.mp4", 4);
         let cache = Recordings::default();
-        let load = || scan(&dir.0).gallery(&cache, &dir.0, |_| false);
+        let load = || scan(&dir.0).gallery(&cache, cache.begin(), &dir.0, |_| false);
         let key = load()[0].key.clone();
         let result = cache.check(vec![key.clone()], |_| {
-            assert!(cache.entries.try_lock().is_ok(), "the gallery must not wait for a probe");
+            assert!(cache.checks.try_lock().is_ok(), "the gallery must not wait for a probe");
             fs::write(&file, b"new movie").unwrap();
             assert_ne!(load()[0].key, key);
             Ok(true)

@@ -149,9 +149,6 @@ window.addEventListener("blur", () => {
 
 listen("status", (e) => visible && view && renderStatus(e.payload));
 listen("changed", () => visible && refresh());
-listen("library-changed", () => {
-  if (visible && document.body.dataset.pane === "clips" && !Gallery.isOpen()) Gallery.load();
-});
 listen("error", (e) => toast(e.payload, true));
 listen("saved", (e) => {
   if (!visible) return;

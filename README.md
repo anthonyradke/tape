@@ -186,17 +186,20 @@ own process, because a process can only duplicate an output once and replay stay
 The replay benchmark measures ingest, eviction, status queries and snapshots with synthetic packets
 in buffers from two minutes to an hour. The `freeze` measurements cover taking and dropping the
 snapshot used by the save command. The `walk` measurement includes reading each selected packet's
-timestamp. Both exclude writing the MP4.
+timestamp. Both exclude writing the MP4. The benchmark also measures adding a frame and
+shortening the buffer while a save is still using it.
 
 ```sh
 cargo test --release -p tape-core --test ring_perf -- --ignored --nocapture
 ```
 
-On Windows with Edge and Node.js installed, compare the gallery with a local Git revision.
+On Windows with Edge and Node.js installed, test delayed responses and folder changes in both
+windows, then compare the gallery with a local Git revision.
 The example uses 10,000 clips and three rounds, alternating which version runs first.
 
 ```powershell
 npm.cmd install --prefix target/qa --no-save --ignore-scripts playwright-core
+node scripts/test-gallery.cjs
 node scripts/bench-gallery.cjs 9c1eb5f 10000 3
 ```
 

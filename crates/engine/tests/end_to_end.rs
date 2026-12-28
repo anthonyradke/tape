@@ -61,7 +61,8 @@ fn fixtures() -> &'static (PathBuf, PathBuf) {
     FIXTURES.get_or_init(|| {
         let dir = run_dir();
         let (h264, aac) = (dir.join("v.h264"), dir.join("a.aac"));
-        ffmpeg(&["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=60", "-frames:v", "600", "-pix_fmt", "yuv420p", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0", "-bf", "0", "-c:v", "libx264", "-preset", "ultrafast", "-bsf:v", "h264_metadata=aud=insert", "-f", "h264", h264.to_str().unwrap()]);
+        let gop = GOP.to_string();
+        ffmpeg(&["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=60", "-frames:v", "600", "-pix_fmt", "yuv420p", "-g", &gop, "-keyint_min", &gop, "-sc_threshold", "0", "-bf", "0", "-c:v", "libx264", "-preset", "ultrafast", "-bsf:v", "h264_metadata=aud=insert", "-f", "h264", h264.to_str().unwrap()]);
         ffmpeg(&["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "4", "-ac", "2", "-c:a", "aac", "-f", "adts", aac.to_str().unwrap()]);
 
         let mut video = Vec::new();
@@ -75,12 +76,16 @@ fn fixtures() -> &'static (PathBuf, PathBuf) {
             f.extend_from_slice(&[0, 0, 0, 1]);
             f.extend_from_slice(nal);
         }
-        for f in frames {
+        for (i, f) in frames.iter().enumerate() {
+            let idr = nal_units(f).iter().any(|nal| nal[0] & 0x1f == 5);
+            assert_eq!(idr, i.is_multiple_of(GOP), "unexpected keyframe flag at frame {i}");
             video.extend_from_slice(&(f.len() as u32).to_le_bytes());
-            video.extend_from_slice(&f);
+            video.extend_from_slice(f);
         }
         let video_path = dir.join("video.frames");
         fs::write(&video_path, video).unwrap();
+        // A trim in WebView2 must also start at a real keyframe.
+        fs::write(dir.join("gop.txt"), gop).unwrap();
 
         let data = fs::read(&aac).unwrap();
         let mut audio = Vec::new();

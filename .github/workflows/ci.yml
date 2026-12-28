@@ -47,6 +47,7 @@ jobs:
           name: fixtures
           path: |
             target/tmp/tape-e2e-*/*.frames
+            target/tmp/tape-e2e-*/gop.txt
             /tmp/share-fixture/clip.mp4
 
   audit:
@@ -153,7 +154,7 @@ jobs:
           $env:TAPE_FAKE_VIDEO = $frames.FullName
           $env:TAPE_FAKE_AUDIO = Join-Path $frames.DirectoryName "audio.frames"
           $env:TAPE_FAKE_FOLDER = $folder
-          $env:TAPE_FAKE_GOP = "30"
+          $env:TAPE_FAKE_GOP = (Get-Content -Raw (Join-Path $frames.DirectoryName "gop.txt")).Trim()
           $report = "$env:RUNNER_TEMP\ui-test.json"
           $env:TAPE_UI_TEST = $report
           $app = Start-Process -FilePath target\release\tape.exe -PassThru
@@ -163,7 +164,7 @@ jobs:
           Get-Content $report
           $r = Get-Content $report -Raw | ConvertFrom-Json
           $bad = @()
-          if ($r.failure) { $bad += $r.failure }
+          if ($r.failure) { "::error::$($r.failure)"; exit 1 }
           if ($r.count -ne 2) { $bad += "expected 2 clips, got $($r.count)" }
           foreach ($c in $r.clips) {
             if ($c.game -ne "Test Game") { $bad += "$($c.name): filed under $($c.game)" }
